@@ -534,6 +534,137 @@ describe('keepwarm', () => {
     expect(w.forks.length).toBe(2)
   })
 
+  // A 1h window with a turn at START pings at 50m; the window ends at 60m on a cache read at 50m, so the handoff slot is 100m.
+  const handoffs = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
+    const runs: number[] = []
+    on('command.run', { command: 'handoff' }, () => { runs.push(runs.length); return { text: '' } })
+    return runs
+  }
+
+  test('a window that ends warm runs /handoff once, at the slot its next ping would have taken', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const store = new Map<string, unknown>()
+    const w = world(on, [warm, warm], { commands: ['handoff'], store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    await clock.advance(10 * MIN)
+    expect(w.status.at(-1)).toMatch(/^keepwarm window ended · handoff at \d\d:\d\d$/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/keepwarm    window ended · handoff at/)
+    expect(store.has('deadline:S1')).toBe(false)
+    await clock.advance(39 * MIN)
+    expect(runs.length).toBe(0)
+    await clock.advance(1 * MIN)
+    expect(runs.length).toBe(1)
+    expect(w.forks.length).toBe(1)
+    expect(w.status.at(-1)).toBe(undefined)
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(1)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the row stays above the prompt until the handoff runs', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    handoffs(on)
+    world(on, [warm], { commands: ['handoff'] })
+    await $.session.start({ ...session, surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(60 * MIN)
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toMatch(/warm.*window ended · handoff at \d\d:\d\d/)
+    await clock.advance(40 * MIN)
+    expect(await ui.find({ text: 'cache-tax' })).toBe(undefined)
+  })
+
+  test('without a command named exactly handoff the window ends as before', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const w = world(on, [warm, warm], { commands: ['other:handoff'] })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(60 * MIN)
+    expect(w.status.at(-1)).toBe(undefined)
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(0)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('a turn, /keepwarm off or a new window cancels a pending handoff', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const w = world(on, [warm, warm, warm], { commands: ['handoff'] })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(60 * MIN)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toBe(undefined)
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(0)
+
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(60 * MIN)
+    await $.command.run(run('keepwarm', 'off'))
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(0)
+
+    await $.command.run(run('keepwarm', '10m'))
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    expect(w.status.at(-1)).toMatch(/handoff at/)
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(40 * MIN)
+    expect(runs.length).toBe(0)
+  })
+
+  test('a window that ends cold or after compaction runs no handoff', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const w = world(on, [], { commands: ['handoff'] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(61 * MIN)
+    await $.command.run(run('keepwarm', '30m'))
+    await clock.advance(30 * MIN)
+    expect(w.status.at(-1)).toBe(undefined)
+
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '30m'))
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await clock.advance(30 * MIN)
+    expect(w.status.at(-1)).toBe(undefined)
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(0)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('with always on, the handoff turn does not roll the window into another handoff six hours later', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const w = world(on, Array(20).fill(warm), { commands: ['handoff'] })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always'))
+    await $.turn.complete(turn())
+    await clock.advance(7 * HOUR)
+    expect(runs.length).toBe(1)
+    const forks = w.forks.length
+    // The handoff's own turn completes with usage, as a real one would.
+    await $.turn.complete(turn())
+    await clock.advance(13 * HOUR)
+    expect(runs.length).toBe(1)
+    expect(w.forks.length).toBe(forks)
+    // The person's next turn rolls always again as before.
+    await $.prompt.submit(prompt('back'))
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm 6h00m left/)
+  })
+
   test('the every knob lasts one window only', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [warm, warm, warm, warm])

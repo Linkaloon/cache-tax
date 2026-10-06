@@ -13,6 +13,7 @@ const KEY_DEADLINE = 'deadline'
 const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ALWAYS = 'always'
+const HANDOFF_COMMAND = 'handoff'
 
 // Prompts no person sent, so nobody could send them again after a refusal. Every
 // other origin, including sdk, unclassified and the owner's own Slack or channel
@@ -66,6 +67,8 @@ export type State = {
   coldWritePending: boolean
   misses: Miss[]
   pending: { cancel: () => void } | null
+  handoffAt: number
+  handoffRun: boolean
   last: PingRecord | null
   stopped: string | null
   waitForTurn: boolean
@@ -182,8 +185,14 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
 }
 
+function fmtClock(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 function statusText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
+  if (s.handoffAt) return `keepwarm window ended · handoff at ${fmtClock(s.handoffAt)}`
   if (!s.deadline) return undefined
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
@@ -205,6 +214,7 @@ function disarm(s: State) {
   if (s.pending) s.pending.cancel()
   s.pending = null
   s.tick++
+  s.handoffAt = 0
 }
 
 /** Outdates any ping in flight: /clear, a resume, compaction or stop replaced the state it was sent for. Re-arming or extending the window does not, so a ping out at that moment still counts; a main request outdates it through the request clock. */
@@ -253,15 +263,20 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
 }
 
 async function arm($: EngineInterface, s: State) {
+  // A turn or compaction after the window ended cancels its pending handoff, and the row with it.
+  const handingOff = s.handoffAt > 0
   disarm(s)
   s.retries = 0
-  if (!s.deadline) return
+  if (!s.deadline) {
+    if (handingOff) updateStatus($, s, await $.clock.now())
+    return
+  }
   const now = await $.clock.now()
   // A timer set while the clock was read, such as a retry, is replaced here, never left running beside this one;
   // from this line to the assignment below nothing awaits.
   disarm(s)
   s.retries = 0
-  if (now >= s.deadline) return stop($, s, null)
+  if (now >= s.deadline) return endWindow($, s, now)
   // A cold window still needs expiry cleanup, but must not send a model request.
   if (s.lastRequestAt && !s.compacted && !isCold(s, now)) {
     const untilCold = s.lastRequestAt + TTL_MS - now
@@ -346,6 +361,42 @@ function afterRetries(n: number): string {
   return n ? ` after ${n} ${n === 1 ? 'retry' : 'retries'}` : ''
 }
 
+async function hasHandoff($: EngineInterface): Promise<boolean> {
+  return (await $.command.list()).some(c => c.name === HANDOFF_COMMAND)
+}
+
+/** A window that ends on a warm cache runs /handoff at the slot its next ping would have taken, while the cache can still be read; otherwise it just stops. */
+async function endWindow($: EngineInterface, s: State, now: number) {
+  const from = s.lastRequestAt
+  const at = from + s.every
+  const warm = from > 0 && !s.compacted && !isCold(s, now) && at < from + TTL_MS
+  await stop($, s, null)
+  const tick = s.tick
+  if (!warm || !(await hasHandoff($))) return
+  // A window opened or a timer set while the command list was read owns the schedule now.
+  if (s.tick !== tick || s.deadline || s.pending) return
+  s.handoffAt = at
+  s.pending = $.clock.after(Math.max(1000, at - now), () => { void handoff($, s, from) })
+  updateStatus($, s, now)
+}
+
+async function handoff($: EngineInterface, s: State, from: number) {
+  s.pending = null
+  s.handoffAt = 0
+  const now = await $.clock.now()
+  updateStatus($, s, now)
+  // A request since the window ended means the person is back, or the cache is no longer cheap to read.
+  if (s.deadline || s.lastRequestAt !== from || s.compacted || isCold(s, now) || !(await hasHandoff($))) return
+  // The handoff's own turn must not roll an always window, or it would hand off again six hours later, every six hours.
+  s.handoffRun = true
+  try {
+    await $.command.run({ command: HANDOFF_COMMAND })
+  } catch (err) {
+    s.handoffRun = false
+    $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 /** The reply to an arming command; on a cold cache it says when the first ping can come. */
 /** How long keepwarm holds the cache after a paid cold write: the rolling window when always is on. */
 function holdMs(s: State): number {
@@ -392,7 +443,7 @@ function card(s: State, now: number): string {
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? 'off until the next turn, which arms 6h00m (always)' : 'off (/keepwarm to arm it for 6h00m)'
-  lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
+  lines.push(`keepwarm    ${s.deadline || s.handoffAt ? (statusText(s, now) ?? '').replace(/^keepwarm /, s.deadline ? 'on, ' : '') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   lines.push(`guard       ${s.guard === 'refuse' ? 'refuse once (/cache-tax guard warn to only show the price)' : 'warn only (/cache-tax guard refuse to be stopped once)'}`)
@@ -404,7 +455,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, last: null, stopped: null,
+    guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoffRun: false, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null,
   }
 }
@@ -572,6 +623,7 @@ export const register: Register = on => {
   // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'plugin') return next(e)
+    s.handoffRun = false
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const now = await $.clock.now()
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
@@ -628,7 +680,9 @@ export const register: Register = on => {
     // response touched nothing, and its cache may be cold): a window of at least six hours at the default period,
     // which brings back a stopped window and replaces a shorter one or a testing period. Another session's
     // /keepwarm off or /keepwarm always changes the shared switch, so every such turn reads it.
-    if (e.usage) {
+    const handoffTurn = s.handoffRun
+    s.handoffRun = false
+    if (e.usage && !handoffTurn) {
       const shared = (await $.store.get(KEY_ALWAYS)) === true
       if (s.offs === offs) s.always = shared
       if (s.always) await startWindow($, s, Math.max(DEFAULT_WINDOW_MS, s.deadline - now), PING_AFTER_MS, offs)
