@@ -96,7 +96,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     const value: ModelForkResult = { isAnswered: true, text: 'warm', usage: { input_tokens: a.input ?? 2, output_tokens: a.out ?? 1, cache_read_input_tokens: a.read, cache_creation_input_tokens: a.write } }
     return { value }
   })
-  return { forks, status, logs, entered, reads }
+  return { forks, status, logs, entered, reads, steps: opts.steps ?? [] }
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
@@ -2238,6 +2238,41 @@ describe('keepwarm handover', () => {
     await flush()
     await clock.advance(2 * HOUR)
     expect(args).toEqual([])
+  })
+
+  test('a short window opened and over before the submission arrives still refuses it', async ($, on) => {
+    const { clock } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.command.run(run('keepwarm', '1m'))
+    await clock.advance(1 * MIN)
+    expect((await $.prompt.submit(own)).drop).toMatch(/a keepwarm window opened/)
+  })
+
+  test('another plugin\'s prompt after admission marks the claim ambiguous', async ($, on) => {
+    const g = gate()
+    const { clock, w } = await setup($, on, { submitGate: g.wait })
+    await clock.advance(SLOT)
+    const p = $.prompt.submit(own)
+    await g.at
+    await $.prompt.submit({ text: 'from a peer plugin', wait: false, origin: { kind: 'plugin', name: 'other' } })
+    const turnId = await startTurn($)
+    g.open()
+    await p
+    await finish($, turnId)
+    expect(handed(w)[0]).toMatch(/may not be the handoff's own turn/)
+  })
+
+  test('the handoff\'s cost is priced per request, each at its own tier', async ($, on) => {
+    // Two Haiku 5.5 requests of 60k each: short-prompt rates, not the long tier their 120k sum would take.
+    const step = usage({ model: 'claude-haiku-5-5', input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 60000, cache_creation_input_tokens: 0 })
+    const { clock, w } = await setup($, on, { steps: [] })
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    w.steps.push(step, step)
+    for (const index of [0, 1]) for await (const c of $.turn.step({ turnId, index, model: 'claude-haiku-5-5', messageCount: 2 })) void c
+    await finish($, turnId, { usage: usage({ model: 'claude-haiku-5-5', input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 120000, cache_creation_input_tokens: 0 }) })
+    expect(handed(w)[0]).toMatch(/, \$0\.00$/)
   })
 
   test('session start names the newest handover in the folder', async ($, on) => {
