@@ -1,0 +1,11 @@
+{
+  "name": "jl-mods",
+  "owner": { "name": "Jeremy Link" },
+  "plugins": [
+    {
+      "name": "cache-tax",
+      "source": "./",
+      "description": "cache-tax 2.3.0 with the keepwarm handover (local build)"
+    }
+  ]
+}

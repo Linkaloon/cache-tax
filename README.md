@@ -169,3 +169,16 @@ npx -p typescript tsc -p .
 ```
 
 Generated declarations live in `.claude-plugin/types/`. Keep them untracked.
+
+## Local build (branch `jl`)
+
+This clone at `~/code/cache-tax` is what is installed, as `cache-tax@jl-mods`. It is upstream karanb192/cache-tax plus the keepwarm handover. The plan and its review log are in `docs/jl/`. Never rebase in this clone directly.
+
+To take an upstream release:
+
+1. `git -C ~/code/cache-tax fetch --multiple origin pacaya`
+2. `git -C ~/code/cache-tax worktree add -b jl-next ../cache-tax-next jl`
+3. In `../cache-tax-next`: `git rebase origin/main`, resolve conflicts, then `claude plugin validate .` and `claude plugin test .`. Bump the version to `<upstream>-jl.1` and commit.
+4. In `~/code/cache-tax`, with a clean tree: `git tag jl-before-<date>` (the rollback point), then `git reset --hard jl-next`.
+5. Run `claude plugin marketplace update jl-mods` and `claude plugin update cache-tax@jl-mods`, then `/reload-plugins` or restart sessions. If anything breaks, `git reset --hard jl-before-<date>` and update again.
+6. `git worktree remove ../cache-tax-next` and `git branch -d jl-next`. Check pacaya's new commits at the same time.
