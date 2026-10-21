@@ -2275,6 +2275,17 @@ describe('keepwarm handover', () => {
     expect(handed(w)[0]).toMatch(/, \$0\.00$/)
   })
 
+  test('a handoff with a request at an unknown model reports no price', async ($, on) => {
+    const { clock, w } = await setup($, on, { steps: [] })
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    w.steps.push(usage({ model: 'mystery-1' }), usage({ model: 'claude-fable-5-1' }))
+    for (const index of [0, 1]) for await (const c of $.turn.step({ turnId, index, model: 'claude-fable-5-1', messageCount: 2 })) void c
+    await finish($, turnId)
+    expect(handed(w)[0]).toMatch(/, n\/a$/)
+  })
+
   test('session start names the newest handover in the folder', async ($, on) => {
     mock.clock(on, { now: START })
     const w = world(on, [], { files: [file('2026-10-19_0900 - handover.md', 10, 'file', 5), file('2026-10-20_1450 - keepwarm_handover.md', 10, 'file', 9), file('2026-10-21_0000 - handover.md', 10, 'dir', 99), file('handover.md', 10, 'file', 100)] })

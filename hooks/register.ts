@@ -510,7 +510,8 @@ async function reportHandoff($: EngineInterface, s: State, h: Handoff, e: TurnCo
   const outcome = e.isAborted ? 'aborted' : e.reason === 'answer' ? 'finished' : `ended (${e.reason})`
   // Each request priced at its own model and prompt length when the steps reported usage; else the turn's sum as one request.
   const price = u ? priceOf(u.model || s.lastModel, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens) : null
-  const usd = steps?.priced ? steps.usd : u && price ? pingUsd(u, price) : null
+  // A step that could not be priced leaves the turn unpriced: the sum would price it at another request's model.
+  const usd = steps ? (steps.priced ? steps.usd : null) : u && price ? pingUsd(u, price) : null
   const cost = u ? `, read ${fmtTok(u.cache_read_input_tokens)} / wrote ${fmtTok(u.cache_creation_input_tokens)} tokens, ${fmtUsd(usd)}` : ', no usage reported'
   $.ui.log(`/handoff turn ${outcome}${h.ambiguous ? ' (another prompt arrived as it started, so this may not be the handoff\'s own turn)' : ''}${cost}`)
   try {
