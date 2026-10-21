@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, PromptSubmitInput, PromptSubmitResult, Register, TurnCompleteInput } from 'claude-code'
 import { statusIcons } from './status-icons'
 
 const TTL_MS = 60 * 60 * 1000
@@ -14,6 +14,12 @@ const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ALWAYS = 'always'
 const HANDOFF_COMMAND = 'handoff'
+const HANDOFF_ARGS = 'keepwarm'
+const PLUGIN_NAME = 'cache-tax'
+const HANDOFF_START_MS = 3 * 60 * 1000
+const HANDOFF_FINISH_MS = 20 * 60 * 1000
+const KEEPWARM_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - keepwarm_handover\.md$/
+const ANY_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - (keepwarm_)?handover\.md$/
 
 // Prompts no person sent, so nobody could send them again after a refusal. Every
 // other origin, including sdk, unclassified and the owner's own Slack or channel
@@ -52,6 +58,20 @@ type PingRecord = { at: number; read: number; write: number; usd: number | null;
 type Miss = { at: number; tokens: number; usd: number | null }
 type GuardMode = 'refuse' | 'warn'
 
+// One /handoff keepwarm from dispatch to its turn's end. queued: sent, not yet at prompt.submit. admitted: through
+// the gate, its turn not yet started. running: its turn claimed. cancelled: queued when an off, /clear, compaction
+// or the start deadline came; kept so the gate refuses it if it still arrives.
+export type Handoff = {
+  token: number
+  phase: 'queued' | 'admitted' | 'running' | 'cancelled'
+  ambiguous: boolean
+  from: number
+  dir: string
+  before: Set<string> | null
+  turnId: string | null
+  timers: Array<{ cancel: () => void }>
+}
+
 export type State = {
   hasBand: boolean
   sid: string
@@ -68,7 +88,8 @@ export type State = {
   misses: Miss[]
   pending: { cancel: () => void } | null
   handoffAt: number
-  handoffRun: boolean
+  handoff: Handoff | null
+  handoffToken: number
   last: PingRecord | null
   stopped: string | null
   waitForTurn: boolean
@@ -169,6 +190,7 @@ export function resetForClear(s: State) {
   s.misses = []
   s.waitForTurn = false
   s.stepWrites = null
+  cancelQueued(s)
   outdate(s)
   disarm(s)
 }
@@ -370,30 +392,139 @@ async function endWindow($: EngineInterface, s: State, now: number) {
   const from = s.lastRequestAt
   const at = from + s.every
   const warm = from > 0 && !s.compacted && !isCold(s, now) && at < from + TTL_MS
+  const offs = s.offs
   await stop($, s, null)
   const tick = s.tick
   if (!warm || !(await hasHandoff($))) return
-  // A window opened or a timer set while the command list was read owns the schedule now.
-  if (s.tick !== tick || s.deadline || s.pending) return
+  // A window opened, an off, a compaction or a timer set while the command list was read owns the schedule now.
+  if (s.tick !== tick || s.offs !== offs || s.deadline || s.pending || s.compacted) return
   s.handoffAt = at
   s.pending = $.clock.after(Math.max(1000, at - now), () => { void handoff($, s, from) })
   updateStatus($, s, now)
 }
 
+/** Whether a handoff for the window that ended at `from` may still go: no window since, no request since, the cache warm. */
+function stillDue(s: State, from: number, now: number): boolean {
+  return !s.deadline && s.lastRequestAt === from && !s.compacted && !isCold(s, now)
+}
+
+/** The handover names in `dir`, or null when it cannot be listed. */
+async function handoverNames($: EngineInterface, dir: string): Promise<Set<string> | null> {
+  try {
+    return new Set((await $.fs.list(dir)).filter(f => KEEPWARM_HANDOVER.test(f.name)).map(f => f.name))
+  } catch {
+    return null
+  }
+}
+
 async function handoff($: EngineInterface, s: State, from: number) {
   s.pending = null
   s.handoffAt = 0
+  const offs = s.offs
+  updateStatus($, s, await $.clock.now())
+  // One at a time: a record in any phase, a cancelled one included, holds the slot.
+  if (s.handoff || !(await hasHandoff($))) return
+  const dir = await $.session.cwd()
+  const before = await handoverNames($, dir)
   const now = await $.clock.now()
-  updateStatus($, s, now)
-  // A request since the window ended means the person is back, or the cache is no longer cheap to read.
-  if (s.deadline || s.lastRequestAt !== from || s.compacted || isCold(s, now) || !(await hasHandoff($))) return
-  // The handoff's own turn must not roll an always window, or it would hand off again six hours later, every six hours.
-  s.handoffRun = true
+  // Checked after the last await, and the record set below with none in between.
+  if (s.handoff || s.offs !== offs || !stillDue(s, from, now)) return
+  const h: Handoff = { token: ++s.handoffToken, phase: 'queued', ambiguous: false, from, dir, before, turnId: null, timers: [] }
+  s.handoff = h
+  h.timers.push($.clock.after(HANDOFF_START_MS, () => { void startOverdue($, s, h.token) }))
   try {
-    await $.command.run({ command: HANDOFF_COMMAND })
+    // Resolves alike whether the submission was admitted or dropped, so only a rejection says anything here.
+    await $.command.run({ command: HANDOFF_COMMAND, args: HANDOFF_ARGS })
   } catch (err) {
-    s.handoffRun = false
+    if (s.handoff === h && h.phase !== 'running') release(s, h)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+function release(s: State, h: Handoff) {
+  for (const t of h.timers) t.cancel()
+  h.timers = []
+  if (s.handoff === h) s.handoff = null
+}
+
+/** An off, /clear or compaction stops a handoff not yet through the gate; one admitted or running can no longer be stopped. */
+function cancelQueued(s: State) {
+  if (s.handoff?.phase === 'queued') s.handoff.phase = 'cancelled'
+}
+
+async function startOverdue($: EngineInterface, s: State, token: number) {
+  const h = s.handoff
+  if (!h || h.token !== token) return
+  if (h.phase === 'queued') {
+    h.phase = 'cancelled'
+    $.ui.log('/handoff was queued but never started; automatic handoffs are off in this session until it restarts')
+  } else if (h.phase === 'admitted') $.ui.log('/handoff admitted but its turn has not started')
+}
+
+async function finishOverdue($: EngineInterface, s: State, token: number) {
+  const h = s.handoff
+  if (h && h.token === token && h.phase === 'running') $.ui.log('/handoff started but has not finished (a permission prompt or question may be waiting)')
+}
+
+/** The gate at the handoff's own submission: refuses one that is stale, then admits it before the engine starts its turn. */
+async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (e: PromptSubmitInput) => Promise<PromptSubmitResult>): Promise<PromptSubmitResult> {
+  const h = s.handoff
+  const now = await $.clock.now()
+  // Read again after the await: nothing below awaits before the phase is set.
+  const why = !h || s.handoff !== h ? 'no handoff was pending'
+    : h.phase === 'cancelled' ? 'it was cancelled'
+    : h.phase !== 'queued' ? 'one is already running'
+    : s.deadline ? 'a keepwarm window opened'
+    : s.lastRequestAt !== h.from ? 'a request came in after the window ended'
+    : s.compacted ? 'the conversation was compacted'
+    : isCold(s, now) ? 'the cache went cold'
+    : null
+  if (why) {
+    if (h && s.handoff === h && (h.phase === 'queued' || h.phase === 'cancelled')) release(s, h)
+    $.ui.log(`/handoff keepwarm refused: ${why}`)
+    return { drop: `cache-tax: /handoff keepwarm skipped, ${why}` }
+  }
+  // Admitted before next: the engine starts the turn while next is still pending.
+  h!.phase = 'admitted'
+  const r = await next(e)
+  if (r.drop !== undefined && s.handoff === h && h!.phase === 'admitted') {
+    release(s, h!)
+    $.ui.log(`/handoff was refused further down: ${r.drop}`)
+  }
+  return r
+}
+
+function isOwnHandoff(e: PromptSubmitInput): boolean {
+  return e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME && e.command?.name === HANDOFF_COMMAND && e.command.args.trim() === HANDOFF_ARGS
+}
+
+/** Logs the handoff turn's outcome and cost, then whether a new handover file appeared. Never throws. */
+async function reportHandoff($: EngineInterface, s: State, h: Handoff, e: TurnCompleteInput) {
+  const u = e.usage
+  const outcome = e.isAborted ? 'aborted' : e.reason === 'answer' ? 'finished' : `ended (${e.reason})`
+  const price = u ? priceOf(u.model || s.lastModel, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens) : null
+  const cost = u ? `, read ${fmtTok(u.cache_read_input_tokens)} / wrote ${fmtTok(u.cache_creation_input_tokens)} tokens, ${fmtUsd(price ? pingUsd(u, price) : null)}` : ', no usage reported'
+  $.ui.log(`/handoff turn ${outcome}${h.ambiguous ? ' (another prompt arrived as it started, so this may not be the handoff\'s own turn)' : ''}${cost}`)
+  try {
+    if (!h.before) throw new Error('the folder could not be listed before the handoff')
+    const made = (await $.fs.list(h.dir)).filter(f => KEEPWARM_HANDOVER.test(f.name) && !h.before!.has(f.name) && f.kind === 'file' && !f.isLink && f.size > 0)
+    if (made.length) $.ui.log(made.map(f => `handover file appeared: ${f.name} (${f.size.toLocaleString('en-US')} bytes)`).join('\n'))
+    else $.ui.log(`no new handover file in ${h.dir}`)
+  } catch (err) {
+    $.ui.log(`could not check for the handover (${err instanceof Error ? err.message : String(err)})`)
+  }
+}
+
+/** The newest handover in the session's folder, named once at start. */
+async function noticeHandover($: EngineInterface) {
+  try {
+    const dir = await $.session.cwd()
+    const newest = (await $.fs.list(dir))
+      .filter(f => ANY_HANDOVER.test(f.name) && f.kind === 'file' && !f.isLink)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : -1))[0]
+    if (newest) $.ui.log(`last handover in this folder: ${newest.name}`)
+  } catch {
+    // A folder that cannot be listed just gets no notice.
   }
 }
 
@@ -455,7 +586,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoffRun: false, last: null, stopped: null,
+    guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null,
   }
 }
@@ -541,6 +672,7 @@ export const register: Register = on => {
     if (commands.some(c => c.name === 'cache-tax:status')) {
       $.ui.log('the hook form (cache-tax@claude-code-hooks) is also installed, so a cold send is warned about or refused twice. Uninstall it, or /cache-tax guard warn here.')
     }
+    await noticeHandover($)
     updateStatus($, s, now)
     return r
   })
@@ -575,6 +707,7 @@ export const register: Register = on => {
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const now = await $.clock.now()
     if (words[0] === 'off') {
+      cancelQueued(s)
       const wasAlways = s.always
       await stop($, s, null, true)
       return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
@@ -622,8 +755,10 @@ export const register: Register = on => {
 
   // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
+    if (isOwnHandoff(e)) return admit($, s, e, next)
     if (e.origin.kind === 'plugin') return next(e)
-    s.handoffRun = false
+    // A prompt from anyone else between admission and the claim blurs which turn is the handoff's.
+    if (s.handoff?.phase === 'admitted') s.handoff.ambiguous = true
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const now = await $.clock.now()
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
@@ -641,6 +776,17 @@ export const register: Register = on => {
     }
     s.ackedAt = s.lastRequestAt
     return { drop: `cache-tax: ${guardText(s, now)} Send it again to pay it, and keepwarm will then hold the cache for ${fmtDuration(holdMs(s))}. Or /clear and start from a note.` }
+  })
+
+  // The first main-loop turn after admission is the handoff's.
+  on('turn.start', async ($, e, next) => {
+    const h = s.handoff
+    if (!e.agentId && h?.phase === 'admitted') {
+      h.phase = 'running'
+      h.turnId = e.turnId
+      h.timers.push($.clock.after(HANDOFF_FINISH_MS, () => { void finishOverdue($, s, h.token) }))
+    }
+    return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
@@ -680,8 +826,8 @@ export const register: Register = on => {
     // response touched nothing, and its cache may be cold): a window of at least six hours at the default period,
     // which brings back a stopped window and replaces a shorter one or a testing period. Another session's
     // /keepwarm off or /keepwarm always changes the shared switch, so every such turn reads it.
-    const handoffTurn = s.handoffRun
-    s.handoffRun = false
+    const h = s.handoff
+    const handoffTurn = h !== null && h.phase === 'running' && h.turnId === e.turnId
     if (e.usage && !handoffTurn) {
       const shared = (await $.store.get(KEY_ALWAYS)) === true
       if (s.offs === offs) s.always = shared
@@ -703,7 +849,8 @@ export const register: Register = on => {
         const price = priceOf(s.lastModel, prev || s.ctx)
         const usd = s.stepWrites?.priced ? s.stepWrites.usd : price ? write * price[1] / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
-        const extend = s.deadline < now + AUTO_WARM_MS && s.offs === offs
+        // The handoff's own write is scored, but opens no window: nobody is there to use it.
+        const extend = !handoffTurn && s.deadline < now + AUTO_WARM_MS && s.offs === offs
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs)
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` +
           (extend ? ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
@@ -711,6 +858,10 @@ export const register: Register = on => {
     }
     s.coldWritePending = false
     s.stepWrites = null
+    if (handoffTurn) {
+      release(s, h)
+      await reportHandoff($, s, h, e)
+    }
     await arm($, s)
     return r
   })
@@ -719,6 +870,7 @@ export const register: Register = on => {
     const r = await next(e)
     if (!e.agentId) {
       s.compacted = true
+      cancelQueued(s)
       s.ctx = 0
       s.ackedAt = 0
       outdate(s)

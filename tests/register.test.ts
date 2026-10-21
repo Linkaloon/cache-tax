@@ -1,6 +1,6 @@
 import { describe, expect, mock, test, tier } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
-import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
+import type { CommandRunInput, ConfigSetInput, FsEntry, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
 import { fmtDuration, freshState, parseDuration, resetForClear, seedFromResume } from '../hooks/register'
@@ -35,7 +35,7 @@ type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: 
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; files?: FsEntry[]; listError?: () => string | null; listGate?: () => Promise<void>; submitGate?: () => Promise<void>; dropHandoff?: string } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -57,6 +57,13 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   const entered: string[] = []
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('fs.list', async () => {
+    await opts.listGate?.()
+    const err = opts.listError?.()
+    if (err) throw new Error(err)
+    return { value: [...(opts.files ?? [])] }
+  })
   on('session.model', () => ({ value: opts.model ?? 'claude-fable-5-1' }))
   on('session.usage', () => ({ value: { startedAt: START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: [] } }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
@@ -67,7 +74,13 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     yield { kind: 'stop' as const, stopReason: 'end_turn' as const, usage: u }
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: u }
   })
-  on('prompt.submit', ($, e) => { entered.push(e.text); return { text: e.text } })
+  on('prompt.submit', async ($, e) => {
+    if (e.command?.name === 'handoff' && opts.dropHandoff) return { drop: opts.dropHandoff }
+    entered.push(e.text)
+    if (e.command?.name === 'handoff') await opts.submitGate?.()
+    return { text: e.text }
+  })
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('session.compact', ($, e) => ({ messages: e.messages }))
   on('classic.SessionStart', () => ({}))
   on('ui.log', ($, e) => { logs.push(e.text); return { value: undefined } })
@@ -535,10 +548,22 @@ describe('keepwarm', () => {
   })
 
   // A 1h window with a turn at START pings at 50m; the window ends at 60m on a cache read at 50m, so the handoff slot is 100m.
-  const handoffs = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
+  const handoffs = (on: On) => {
     const runs: number[] = []
     on('command.run', { command: 'handoff' }, () => { runs.push(runs.length); return { text: '' } })
     return runs
+  }
+
+  // What the engine does with a plugin's $.command.run of a skill: the submission, then its turn.
+  type Engine = Parameters<TestBody>[0]
+  const ownHandoff: PromptSubmitInput = { text: '/handoff keepwarm', wait: false, origin: { kind: 'plugin', name: 'cache-tax' }, command: { name: 'handoff', args: 'keepwarm' } }
+  const handoffTurn = async ($: Engine, over: Partial<AnsweredTurn> = {}) => {
+    const r = await $.prompt.submit(ownHandoff)
+    if (r.drop !== undefined) return r
+    const turnId = 'h' + ++turns
+    await $.turn.start({ text: '', turnId })
+    await $.turn.complete(turn({ turnId, ...over }))
+    return r
   }
 
   test('a window that ends warm runs /handoff once, at the slot its next ping would have taken', async ($, on) => {
@@ -655,7 +680,7 @@ describe('keepwarm', () => {
     expect(runs.length).toBe(1)
     const forks = w.forks.length
     // The handoff's own turn completes with usage, as a real one would.
-    await $.turn.complete(turn())
+    await handoffTurn($)
     await clock.advance(13 * HOUR)
     expect(runs.length).toBe(1)
     expect(w.forks.length).toBe(forks)
@@ -1978,5 +2003,247 @@ describe('/keepwarm off while a turn is running', () => {
     for await (const c of $.turn.step({ turnId: 'comeback', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
     expect(store.get('deadline:S1')).toBe(START + 2 * HOUR + 3 * HOUR)
+  })
+})
+
+describe('keepwarm handover', () => {
+  // A 1h window with a turn at START pings at 50m and ends at 60m; the handoff slot is 100m.
+  const SLOT = 100 * MIN
+  type Engine = Parameters<TestBody>[0]
+  const own: PromptSubmitInput = { text: '/handoff keepwarm', wait: false, origin: { kind: 'plugin', name: 'cache-tax' }, command: { name: 'handoff', args: 'keepwarm' } }
+  const file = (name: string, size = 100, kind: FsEntry['kind'] = 'file', mtimeMs = 0): FsEntry => ({ name, kind, size, mtimeMs, isLink: false })
+  const NAME = '2026-10-20_1450 - keepwarm_handover.md'
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const gate = () => {
+    let open = () => {}
+    let reached = () => {}
+    const at = new Promise<void>(r => { reached = r })
+    const opened = new Promise<void>(r => { open = r })
+    return { wait: async () => { reached(); await opened }, at, open: () => open() }
+  }
+  let ids = 0
+  const startTurn = async ($: Engine) => { const turnId = 'x' + ++ids; await $.turn.start({ text: '', turnId }); return turnId }
+  const finish = async ($: Engine, turnId: string, over: Partial<AnsweredTurn> = {}) => $.turn.complete(turn({ turnId, ...over }))
+
+  async function setup($: Engine, on: On, opts: Parameters<typeof world>[2] & { reject?: boolean; every?: string } = {}) {
+    const clock = mock.clock(on, { now: START })
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => {
+      args.push(String(e.args))
+      if (opts.reject) throw new Error('engine busy')
+      return { text: '' }
+    })
+    const w = world(on, Array(10).fill(warm), { commands: ['handoff'], ...opts })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', opts.every ? `1h every ${opts.every}` : '1h'))
+    await $.turn.complete(turn())
+    return { clock, args, w }
+  }
+  const handed = (w: { logs: string[] }) => w.logs.filter(l => l.startsWith('/handoff turn'))
+
+  test('dispatches /handoff keepwarm, logs the turn\'s usage and the new file, and frees the slot', async ($, on) => {
+    const files: FsEntry[] = [file('notes.md')]
+    const { clock, args, w } = await setup($, on, { files })
+    await clock.advance(SLOT)
+    expect(args).toEqual(['keepwarm'])
+    const turnId = (await $.prompt.submit(own), await startTurn($))
+    files.push(file(NAME, 4200))
+    await finish($, turnId)
+    expect(handed(w)).toEqual(['/handoff turn finished, read 200k / wrote 500 tokens, $0.06'])
+    expect(w.logs).toContain(`handover file appeared: ${NAME} (4,200 bytes)`)
+    await clock.advance(3 * MIN)
+    expect(w.logs.some(l => l.includes('never started'))).toBe(false)
+  })
+
+  test('a same-name file from before, an empty file and a directory are not counted', async ($, on) => {
+    const files: FsEntry[] = [file(NAME)]
+    const { clock, w } = await setup($, on, { files })
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    files.push(file('2026-10-20_1450_2 - keepwarm_handover.md', 0), file('2026-10-20_1451 - keepwarm_handover.md', 0, 'dir'), file('2026-10-20_1451 - handover.md'))
+    await finish($, turnId)
+    expect(w.logs).toContain('no new handover file in /work')
+  })
+
+  test('a listing error after the turn is logged and the turn still completes', async ($, on) => {
+    let fail = false
+    const { clock, w } = await setup($, on, { listError: () => fail ? 'EACCES' : null })
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    fail = true
+    expect((await finish($, turnId)).text).toBe('ok')
+    // The harness reports a throwing hook as unanswered, so only the prefix is fixed.
+    expect(w.logs.some(l => l.startsWith('could not check for the handover ('))).toBe(true)
+  })
+
+  test('a person\'s turn while the handoff is queued is not claimed, and the late submission is refused', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.prompt.submit(prompt('back again'))
+    await finish($, await startTurn($))
+    expect(handed(w)).toEqual([])
+    const r = await $.prompt.submit(own)
+    expect(r.drop).toMatch(/a request came in after the window ended/)
+    expect(w.entered).not.toContain('/handoff keepwarm')
+  })
+
+  test('/keepwarm off, /clear and compaction cancel a queued handoff, which is then refused', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.command.run(run('keepwarm', 'off'))
+    expect((await $.prompt.submit(own)).drop).toMatch(/it was cancelled/)
+    expect(w.logs).toContain('/handoff keepwarm refused: it was cancelled')
+    // Released by the refusal: a second copy finds nothing pending.
+    expect((await $.prompt.submit(own)).drop).toMatch(/no handoff was pending/)
+  })
+
+  test('compaction cancels a queued handoff', async ($, on) => {
+    const { clock } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    expect((await $.prompt.submit(own)).drop).toMatch(/it was cancelled/)
+  })
+
+  test('a submission that arrives after the cache went cold is refused', async ($, on) => {
+    // every 59m: ping at 59m, window ends 60m, slot at 118m, cold at 119m.
+    const { clock, args } = await setup($, on, { every: '59m' })
+    await clock.advance(118 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    await clock.advance(1 * MIN)
+    expect((await $.prompt.submit(own)).drop).toMatch(/the cache went cold/)
+  })
+
+  test('a turn that starts while the submission is still pending is the handoff\'s', async ($, on) => {
+    const g = gate()
+    const { clock, w } = await setup($, on, { submitGate: g.wait })
+    await clock.advance(SLOT)
+    const p = $.prompt.submit(own)
+    await g.at
+    const turnId = await startTurn($)
+    g.open()
+    await p
+    await finish($, turnId)
+    expect(handed(w)).toHaveLength(1)
+    expect(handed(w)[0]).not.toMatch(/may not be/)
+  })
+
+  test('a person\'s prompt after admission keeps the record and marks the claim ambiguous', async ($, on) => {
+    const g = gate()
+    const { clock, w } = await setup($, on, { submitGate: g.wait })
+    await clock.advance(SLOT)
+    const p = $.prompt.submit(own)
+    await g.at
+    await $.prompt.submit(prompt('hello'))
+    const turnId = await startTurn($)
+    g.open()
+    await p
+    await finish($, turnId)
+    expect(handed(w)[0]).toMatch(/may not be the handoff's own turn/)
+  })
+
+  test('the start deadline after admission only logs; the turn is still tracked', async ($, on) => {
+    const g = gate()
+    const { clock, w } = await setup($, on, { submitGate: g.wait })
+    await clock.advance(SLOT)
+    const p = $.prompt.submit(own)
+    await g.at
+    await clock.advance(3 * MIN)
+    expect(w.logs).toContain('/handoff admitted but its turn has not started')
+    const turnId = await startTurn($)
+    g.open()
+    await p
+    await finish($, turnId)
+    expect(handed(w)).toHaveLength(1)
+  })
+
+  test('a handoff that never reaches the gate is cancelled at three minutes and refused if it comes later', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(SLOT + 3 * MIN)
+    expect(w.logs).toContain('/handoff was queued but never started; automatic handoffs are off in this session until it restarts')
+    // An unrelated turn is not claimed.
+    await finish($, await startTurn($))
+    expect(handed(w)).toEqual([])
+    expect((await $.prompt.submit(own)).drop).toMatch(/it was cancelled/)
+  })
+
+  test('a drop further down releases the record and the next turn is not claimed', async ($, on) => {
+    const { clock, w } = await setup($, on, { dropHandoff: 'a hook said no' })
+    await clock.advance(SLOT)
+    expect((await $.prompt.submit(own)).drop).toBe('a hook said no')
+    expect(w.logs).toContain('/handoff was refused further down: a hook said no')
+    await finish($, await startTurn($))
+    expect(handed(w)).toEqual([])
+  })
+
+  test('a rejected $.command.run releases the record and the next turn is not claimed', async ($, on) => {
+    const { clock, w } = await setup($, on, { reject: true })
+    await clock.advance(SLOT)
+    expect(w.logs.some(l => l.startsWith('the handoff did not run, '))).toBe(true)
+    await finish($, await startTurn($))
+    expect(handed(w)).toEqual([])
+    expect((await $.prompt.submit(own)).drop).toMatch(/no handoff was pending/)
+  })
+
+  test('a large cache write on the handoff turn is scored but opens no window', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    await finish($, turnId, { usage: usage({ cache_creation_input_tokens: 300000, cache_read_input_tokens: 0 }) })
+    expect(w.logs.some(l => l.startsWith('cold write of 300k tokens paid') && !l.includes('Keeping'))).toBe(true)
+    expect(w.status.at(-1)).toBe(undefined)
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the finish timer logs a stalled handoff turn and keeps waiting for it', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    await clock.advance(20 * MIN)
+    expect(w.logs).toContain('/handoff started but has not finished (a permission prompt or question may be waiting)')
+    await finish($, turnId)
+    expect(handed(w)).toHaveLength(1)
+  })
+
+  test('/keepwarm off while the handoff reads the folder sends nothing', async ($, on) => {
+    const g = gate()
+    let held = false
+    const { clock, args } = await setup($, on, { listGate: () => held ? g.wait() : Promise.resolve() })
+    held = true
+    void clock.advance(SLOT)
+    await g.at
+    await $.command.run(run('keepwarm', 'off'))
+    g.open()
+    await flush()
+    await clock.advance(MIN)
+    expect(args).toEqual([])
+  })
+
+  test('/keepwarm off while the window is ending schedules no handoff', async ($, on) => {
+    const g = gate()
+    let held = false
+    const store = new Map<string, unknown>()
+    const { clock, args } = await setup($, on, { store, storeGate: async (op, key) => { if (held && op === 'delete' && key === 'deadline:S1') await g.wait() } })
+    held = true
+    void clock.advance(60 * MIN)
+    await g.at
+    held = false
+    const off = $.command.run(run('keepwarm', 'off'))
+    g.open()
+    await off
+    await flush()
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
+  test('session start names the newest handover in the folder', async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, [], { files: [file('2026-10-19_0900 - handover.md', 10, 'file', 5), file('2026-10-20_1450 - keepwarm_handover.md', 10, 'file', 9), file('2026-10-21_0000 - handover.md', 10, 'dir', 99), file('handover.md', 10, 'file', 100)] })
+    await $.session.start(session)
+    expect(w.logs).toContain('last handover in this folder: 2026-10-20_1450 - keepwarm_handover.md')
   })
 })
