@@ -2749,6 +2749,11 @@ describe('idle handoff', () => {
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
     expect(args).toEqual(['keepwarm'])
+    // The window kind stays off too.
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual(['keepwarm'])
   })
 
   test('a turn while a window handoff is queued gets an idle handoff once that is refused', async ($, on) => {

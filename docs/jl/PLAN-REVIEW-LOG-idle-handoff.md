@@ -229,3 +229,13 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted all three. Re-arming after a release happens only when a request came in since the released handoff's stretch began, for both kinds, so a missing command or a refusal in the same stretch never retries (1, 3). A stall sets a session-level block that outlives the record and its late refusal (2). Tests: no retry without /handoff, stall then late refusal, a turn during a queued window handoff. 198 tests pass.
+
+## Build review - Codex round 6
+
+1. **[P1] Stalled-handoff suppression still allows window-end handoffs.** `hooks/register.ts:636` checks `s.stalled` only through the idle-kind eligibility path. After a stalled record’s late refusal releases it, a subsequent warm keepwarm window can dispatch and admit another window-end handoff. Reproduced in memory: `stalled === true`, one window dispatch, admission accepted. Plan §2 requires suppression of both kinds until restart.  
+   **Fix:** Check `s.stalled` in shared dispatch and admission checks, and add a regression test covering a window-end handoff after a stalled record is released.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted. The stall block now also stops window-end scheduling, dispatch and admission; regression test extended to a later warm window.

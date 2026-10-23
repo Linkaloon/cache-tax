@@ -463,7 +463,8 @@ async function decideWindowHandoff($: EngineInterface, s: State, now: number): P
   const offs = s.offs
   await stop($, s, null)
   const tick = s.tick
-  if (!warm || !(await hasHandoff($))) return false
+  // After a stall no automatic handoff of either kind runs again in this process.
+  if (!warm || s.stalled || !(await hasHandoff($))) return false
   // A window opened, an off, a compaction or a timer set while the command list was read owns the schedule now.
   if (s.tick !== tick || s.offs !== offs || s.deadline || s.pending || s.compacted) return false
   s.handoffAt = at
@@ -633,7 +634,7 @@ async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
   const now = await $.clock.now()
   // Checked after the last await, and the record set below with none in between.
   const due = idle ? !s.handoff && idle.state === 'preparing' && idleBlock(s, now, idle) === null
-    : !s.handoff && s.offs === offs && stillDue(s, from, windows, now)
+    : !s.handoff && !s.stalled && s.offs === offs && stillDue(s, from, windows, now)
   if (!due) {
     drop()
     if (idle) updateStatus($, s, now)
@@ -695,6 +696,7 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
   const why = !h || s.handoff !== h ? 'no handoff was pending'
     : h.phase === 'cancelled' ? 'it was cancelled'
     : h.phase !== 'queued' ? 'one is already running'
+    : s.stalled ? 'automatic handoffs are off after a stalled handoff'
     : s.deadline || s.windows !== h.windows ? 'a keepwarm window opened'
     : s.lastRequestAt !== h.from ? (h.kind === 'idle' ? 'a request came in' : 'a request came in after the window ended')
     : s.compacted ? 'the conversation was compacted'
