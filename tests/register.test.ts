@@ -2558,6 +2558,79 @@ describe('idle handoff', () => {
     expect(args).toEqual(['keepwarm'])
   })
 
+  // A clock whose next read can be held, so a reconciliation can be parked across its one await.
+  function heldClock(on: On) {
+    const c = { now: START, hold: false, timers: [] as Array<() => void>, g: gate() }
+    on('clock.now', async () => {
+      if (c.hold) { c.hold = false; await c.g.wait() }
+      return { value: c.now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(r => { c.timers.push(() => r({ value: undefined })) }))
+    return c
+  }
+
+  test('a reconciliation parked on the clock yields to a later one', async ($, on) => {
+    const c = heldClock(on)
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    world(on, [], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    c.hold = true
+    const first = $.command.run(run('keepwarm', 'idle-handoff on'))
+    await c.g.at
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    const due = await card($)
+    c.g.open()
+    await first
+    expect(await card($)).toBe(due)
+    c.now += 50 * MIN
+    for (const t of c.timers.splice(0)) t()
+    await settle()
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a reconciliation parked on the clock while the timer moves to preparing replaces nothing', async ($, on) => {
+    const c = heldClock(on)
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    world(on, [], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    c.now += 50 * MIN
+    c.hold = true
+    const parked = $.command.run(run('keepwarm', 'idle-handoff on'))
+    await c.g.at
+    for (const t of c.timers.splice(0)) t()
+    await settle()
+    expect(args).toEqual(['keepwarm'])
+    c.g.open()
+    await parked
+    await settle()
+    expect(await card($)).toBe('handoff     idle handoff on, queued')
+    expect(c.timers.length).toBe(1)
+    expect((await $.prompt.submit(own)).drop).toBe(undefined)
+  })
+
+  test('a repeated off still beats a stale completion read', async ($, on) => {
+    const store = new Map<string, unknown>()
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { store, storeGate: async (op, key) => { if (hold && op === 'get' && key === 'idleHandoff') { hold = false; await g.wait() } } })
+    store.set('idleHandoff', true)
+    await $.command.run(run('keepwarm', 'idle-handoff off'))
+    store.set('idleHandoff', true)
+    hold = true
+    const done = $.turn.complete(turn())
+    await g.at
+    const off = $.command.run(run('keepwarm', 'idle-handoff off'))
+    g.open()
+    await Promise.all([done, off])
+    expect(await card($)).toBe('handoff     idle handoff off (/keepwarm idle-handoff on)')
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
   test('reconciliation while preparing or queued leaves the owner and its gate standing', async ($, on) => {
     const g = gate()
     let hold = false

@@ -85,7 +85,6 @@ export type IdleSched = {
   from: number
   windows: number
   offs: number
-  idleRev: number
   at: number
   state: 'scheduled' | 'preparing' | 'queued' | 'admitted' | 'running'
   timer: { cancel: () => void } | null
@@ -130,7 +129,8 @@ export type State = {
   idleDone: boolean
   inTurn: boolean
   ending: boolean
-  windowPreparing: boolean
+  windowPreparing: number
+  windowPrepToken: number
   idle: IdleSched | null
   idleGen: number
 }
@@ -473,9 +473,10 @@ async function decideWindowHandoff($: EngineInterface, s: State, now: number): P
     if (s.tick !== mine) return
     s.pending = null
     s.handoffAt = 0
-    // Holds off the idle handoff until this one is sent or abandoned.
-    s.windowPreparing = true
-    void handoff($, s, { kind: 'window', from, offs, windows, idle: null })
+    // Holds off the idle handoff until this one is sent or abandoned; only this invocation's token clears it.
+    const prep = ++s.windowPrepToken
+    s.windowPreparing = prep
+    void handoff($, s, { kind: 'window', from, offs, windows, idle: null, prep })
   })
   updateStatus($, s, now)
   return true
@@ -488,7 +489,6 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
     if (s.lastRequestAt !== sched.from) return 'a request came in'
     if (s.windows !== sched.windows) return 'a window opened'
     if (s.offs !== sched.offs) return 'keepwarm off'
-    if (s.idleRev !== sched.idleRev) return 'switch changed'
   }
   if (!s.idleHandoff) return 'off'
   if (s.always) return 'always is on'
@@ -536,7 +536,7 @@ async function reconcileIdle($: EngineInterface, s: State) {
   if (prev) releaseIdle(s, prev)
   const at = s.lastRequestAt + IDLE_HANDOFF_MS
   if (!why && at < s.lastRequestAt + TTL_MS - MIN_PING_MS) {
-    const sched: IdleSched = { gen, from: s.lastRequestAt, windows: s.windows, offs: s.offs, idleRev: s.idleRev, at, state: 'scheduled', timer: null }
+    const sched: IdleSched = { gen, from: s.lastRequestAt, windows: s.windows, offs: s.offs, at, state: 'scheduled', timer: null }
     sched.timer = $.clock.after(Math.max(1000, at - now), () => { void fireIdle($, s, sched) })
     s.idle = sched
   }
@@ -547,7 +547,14 @@ async function fireIdle($: EngineInterface, s: State, sched: IdleSched) {
   if (s.idle !== sched || sched.state !== 'scheduled') return
   sched.state = 'preparing'
   sched.timer = null
-  const now = await $.clock.now()
+  let now: number
+  try {
+    now = await $.clock.now()
+  } catch (err) {
+    releaseIdle(s, sched)
+    $.ui.log(`the idle handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
+    return
+  }
   if (idleBlock(s, now, sched) || sched.state !== 'preparing') {
     releaseIdle(s, sched)
     updateStatus($, s, now)
@@ -577,7 +584,11 @@ async function handoverNames($: EngineInterface, dir: string): Promise<Set<strin
   }
 }
 
-type HandoffOwner = { kind: 'window' | 'idle'; from: number; offs: number; windows: number; idle: IdleSched | null }
+type HandoffOwner = { kind: 'window' | 'idle'; from: number; offs: number; windows: number; idle: IdleSched | null; prep?: number }
+
+function endPreparing(s: State, own: HandoffOwner) {
+  if (own.prep && s.windowPreparing === own.prep) s.windowPreparing = 0
+}
 
 // The caller owns the dispatch: a window's timer passes the off and window counts as it fired, the idle owner its own.
 async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
@@ -588,7 +599,7 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
     if (own.idle) releaseIdle(s, own.idle)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   } finally {
-    if (own.kind === 'window') s.windowPreparing = false
+    endPreparing(s, own)
   }
 }
 
@@ -618,7 +629,7 @@ async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
   }
   h.timers.push($.clock.after(HANDOFF_START_MS, () => { void startOverdue($, s, h.token) }))
   // Sent or abandoned from here on: the record holds the slot.
-  if (own.kind === 'window') s.windowPreparing = false
+  endPreparing(s, own)
   try {
     // Resolves alike whether the submission was admitted or dropped, so only a rejection says anything here.
     await $.command.run({ command: HANDOFF_COMMAND, args: HANDOFF_ARGS })
@@ -788,7 +799,7 @@ export function freshState(): State {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
-    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: false, idle: null, idleGen: 0,
+    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: 0, windowPrepToken: 0, idle: null, idleGen: 0,
   }
 }
 
@@ -916,12 +927,11 @@ export const register: Register = on => {
     if (words[0] === 'idle-handoff' || words[0] === 'idle') {
       if (words[1] !== 'on' && words[1] !== 'off') return { text: '/keepwarm idle-handoff takes on or off' }
       const want = words[1] === 'on'
-      // A real change bumps the revision, so a read already queued or an owner already out yields to it; repeating the current value refuses nothing.
-      if (want !== s.idleHandoff) {
-        s.idleRev++
-        s.idleHandoff = want
-        if (!want) invalidateIdle(s)
-      }
+      // Every command bumps the revision, so a read already queued yields to it; an off always ends the owner,
+      // while a repeated on leaves one standing (owners check the switch itself, not the revision).
+      s.idleRev++
+      s.idleHandoff = want
+      if (!want) invalidateIdle(s)
       // Enqueued before any await, so writes land in the order the commands came.
       const write = idleOp(s, () => want ? $.store.delete(KEY_IDLE) : $.store.set(KEY_IDLE, false))
       let failed = ''

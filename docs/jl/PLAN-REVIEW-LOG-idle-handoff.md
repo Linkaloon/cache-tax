@@ -174,3 +174,22 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted all six. Switch and off now act before the first await, writes enqueued in command order, and a repeated value no longer bumps the revision (1). /clear cancels and invalidates synchronously (2). Window callback checks its tick and uses ownership captured at scheduling (3). windowPreparing blocks the idle handoff until the window handoff is sent or abandoned (4). Preparation errors release the idle owner and are logged (5). Barrier tests added for stale callbacks and concurrent reconciliation, reconciliation while preparing and queued, the 59-minute cutoff at admission, completion bookkeeping, and window preparation (6). 190 tests pass.
+
+## Build review - Codex round 2
+
+1. **[P1] Repeating off lets a stale read re-enable idle handoff.** `hooks/register.ts:920` skips the revision bump when the requested value matches local state, contrary to plan §8. With local state off, hold a completion read returning “on”, issue off again, then release the read. Reproduced result: local state on, persisted state off, idle timer scheduled.  
+   **Fix:** Increment `idleRev` for every switch command and invalidate on every off, while preserving owners for repeated on.
+
+2. **[P2] The timer’s first clock failure still strands ownership.** `hooks/register.ts:550` awaits the clock after setting `preparing`, outside the new exception handler. A rejected clock leaves the owner retained indefinitely, so subsequent reconciliations return immediately. Reproduced in memory.  
+   **Fix:** Catch failures across the entire `fireIdle()` preparation path and release the matching owner.
+
+3. **[P2] An older window preparation clears a newer preparation’s protection.** `hooks/register.ts:591` unconditionally resets the shared `windowPreparing` boolean. If an old preparation is held across a replacement window’s expiry, its eventual exit clears the newer preparation’s marker. Reproduced result: `idleBlock()` returns eligible while the newer window handoff still awaits cwd, allowing idle dispatch to displace it.  
+   **Fix:** Replace the boolean with an owner token and clear it only when the exiting invocation still owns it.
+
+4. **[P2] The added reconciliation test does not exercise the required clock barriers.** `tests/register.test.ts:2541` invokes concurrent commands without holding `clock.now`, and never forces reconciliation to overlap `scheduled → preparing`. It therefore leaves plan §11 tests 22 and 32 uncovered.  
+   **Fix:** Add gated-clock tests that explicitly control reconciliation ordering and the timer’s transition to `preparing`.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted all four. Every switch command bumps idleRev and every off invalidates; owners no longer carry the revision (they check the switch itself), so a repeated on leaves one standing (1). fireIdle releases its owner if the clock read fails (2). windowPreparing is an invocation token cleared only by its owner (3). Gated-clock tests for a parked reconciliation against a later one and against the timer moving to preparing, plus a repeated off against a stale read (4). 193 tests pass.
