@@ -249,3 +249,4 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted. s.ending is now a count of window-end decisions in flight, each clearing only its own; overlapping-decisions barrier test added (command.list gate in the harness). 199 tests pass.
+## Build review - Codex round 8: VERDICT: APPROVED
