@@ -213,3 +213,19 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted. Every path that releases an idle owner without running it (timer block, clock failure, preparation failure or drop, command.run rejection, gate refusal, downstream drop) now reconciles, so a turn that completed meanwhile gets its own idle handoff. A stalled cancelled record still blocks until its refusal, as in jl.1. Tests for a turn during queued and during preparing. Idle refusal wording no longer mentions a window. 196 tests pass.
+
+## Build review - Codex round 5
+
+1. **[P2] Abandonment now retries the same idle stretch every second.** `hooks/register.ts:516` reconciles unconditionally. With `/handoff` absent, dispatch releases the owner and immediately schedules another overdue timer. Reproduced: three command-list calls across three firings, each leaving a new one-second timer. Command rejection and downstream refusal also re-arm without a newer turn.  
+   **Fix:** Re-arm after abandonment only when a newer real turn has completed, and test that same-stretch failures create no retry timer.
+
+2. **[P1] A late refusal re-enables automation after a stalled handoff.** `hooks/register.ts:697` reconciles after releasing a record cancelled by the three-minute start deadline. Reproduced: let the deadline expire, then deliver its submission at minute 53. The gate refuses it but schedules another handoff one second later, contradicting the promised suppression until restart.  
+   **Fix:** Preserve a session-level stalled-handoff block independently of the retained record, and test late submission after timeout.
+
+3. **[P2] Releasing a queued window handoff still loses the newer idle stretch.** `hooks/register.ts:697` reconciles only for idle-kind records. If a real turn completes while a window handoff is queued, completion cannot schedule past that record. Its subsequent refusal releases the slot without scheduling the eligible idle handoff. Reproduced: eligibility returns `null`, with no owner remaining.  
+   **Fix:** Apply newer-stretch reconciliation after releasing either handoff kind, and add the queued-window regression test.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted all three. Re-arming after a release happens only when a request came in since the released handoff's stretch began, for both kinds, so a missing command or a refusal in the same stretch never retries (1, 3). A stall sets a session-level block that outlives the record and its late refusal (2). Tests: no retry without /handoff, stall then late refusal, a turn during a queued window handoff. 198 tests pass.

@@ -130,6 +130,7 @@ export type State = {
   inTurn: boolean
   ending: boolean
   windowPreparing: number
+  stalled: boolean
   windowPrepToken: number
   idle: IdleSched | null
   idleGen: number
@@ -493,6 +494,7 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
   if (!s.idleHandoff) return 'off'
   if (s.always) return 'always is on'
   if (s.deadline) return 'a keepwarm window is armed'
+  if (s.stalled) return 'automatic handoffs are off after a stalled handoff (until restart)'
   if (s.ending) return 'a window is ending'
   if (s.handoffAt || s.windowPreparing) return 'a window-end handoff is pending'
   const h = s.handoff
@@ -509,11 +511,17 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
   return null
 }
 
-/** Releases an owner that will not run, then lets a newer stretch, such as one a turn opened meanwhile, take its slot. */
+/** Releases an owner that will not run. A newer stretch, opened by a request while it held the slot, then gets its own;
+ *  the same stretch never retries, so a missing command or a refusal cannot loop. */
 function abandonIdle($: EngineInterface, s: State, o: IdleSched) {
   if (s.idle !== o) return
   releaseIdle(s, o)
-  void reconcileIdle($, s)
+  afterRelease($, s, o.from)
+}
+
+/** After any handoff that held the slot is gone without running: reconcile only if a request came in since `from`. */
+function afterRelease($: EngineInterface, s: State, from: number) {
+  if (s.lastRequestAt !== from) void reconcileIdle($, s)
 }
 
 function releaseIdle(s: State, o: IdleSched) {
@@ -610,7 +618,7 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   } finally {
     // An abandoned window handoff held off any idle schedule meanwhile, such as after a turn that came in; decide it now.
-    if (endPreparing(s, own)) await reconcileIdle($, s)
+    if (endPreparing(s, own)) afterRelease($, s, own.from)
   }
 }
 
@@ -646,7 +654,7 @@ async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
     await $.command.run({ command: HANDOFF_COMMAND, args: HANDOFF_ARGS })
   } catch (err) {
     if (s.handoff === h && h.phase !== 'running') release(s, h)
-    if (h.idle) void reconcileIdle($, s)
+    afterRelease($, s, h.from)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   }
 }
@@ -668,6 +676,8 @@ async function startOverdue($: EngineInterface, s: State, token: number) {
   if (!h || h.token !== token) return
   if (h.phase === 'queued') {
     h.phase = 'cancelled'
+    // Outlives the record: its late refusal frees the slot, but no idle handoff runs again in this process.
+    s.stalled = true
     $.ui.log('/handoff was queued but never started; automatic handoffs are off in this session until it restarts')
   } else if (h.phase === 'admitted') $.ui.log('/handoff admitted but its turn has not started')
 }
@@ -694,7 +704,7 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
   if (why) {
     if (h && s.handoff === h && (h.phase === 'queued' || h.phase === 'cancelled')) release(s, h)
     // A turn that completed while this one waited could not schedule past it; it can now.
-    if (h?.idle) void reconcileIdle($, s)
+    if (h) afterRelease($, s, h.from)
     const kind = h?.kind === 'idle' ? ' (idle)' : ''
     $.ui.log(`/handoff keepwarm${kind} refused: ${why}`)
     return { drop: `cache-tax: /handoff keepwarm${kind} skipped, ${why}` }
@@ -705,7 +715,7 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
   const r = await next(e)
   if (r.drop !== undefined && s.handoff === h && h!.phase === 'admitted') {
     release(s, h!)
-    if (h!.idle) void reconcileIdle($, s)
+    afterRelease($, s, h!.from)
     $.ui.log(`/handoff was refused further down: ${r.drop}`)
   }
   return r
@@ -814,7 +824,7 @@ export function freshState(): State {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
-    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: 0, windowPrepToken: 0, idle: null, idleGen: 0,
+    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: 0, stalled: false, windowPrepToken: 0, idle: null, idleGen: 0,
   }
 }
 

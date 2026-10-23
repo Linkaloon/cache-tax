@@ -2359,8 +2359,10 @@ describe('idle handoff', () => {
     })
   }
 
-  test('never runs when /handoff is not listed', async ($, on) => {
+  test('never runs when /handoff is not listed, and does not retry in the same stretch', async ($, on) => {
     const { clock, args, w } = await setup($, on, { commands: [] })
+    await clock.advance(55 * MIN)
+    expect(await card($)).toBe('handoff     idle handoff on, not due: not scheduled yet')
     await clock.advance(2 * HOUR)
     expect(args).toEqual([])
     expect(w.logs.some(l => l.startsWith('idle handoff:'))).toBe(false)
@@ -2734,6 +2736,34 @@ describe('idle handoff', () => {
     expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
     await clock.advance(50 * MIN)
     expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a stalled idle handoff turns idle handoffs off until restart, even after its late refusal', async ($, on) => {
+    const { clock, args, w } = await setup($, on)
+    await clock.advance(50 * MIN)
+    await clock.advance(3 * MIN)
+    expect(w.logs.some(l => l.includes('never started'))).toBe(true)
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm (idle) skipped, it was cancelled')
+    await flush()
+    expect(await card($)).toBe('handoff     idle handoff on, not due: automatic handoffs are off after a stalled handoff (until restart)')
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a turn while a window handoff is queued gets an idle handoff once that is refused', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(100 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    await $.turn.complete(turn())
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a handoff is queued')
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm skipped, a request came in after the window ended')
+    await flush()
+    expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm', 'keepwarm'])
   })
 
   test('a window-end handoff being prepared holds off the idle one', async ($, on) => {
