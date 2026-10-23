@@ -239,3 +239,13 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted. The stall block now also stops window-end scheduling, dispatch and admission; regression test extended to a later warm window.
+
+## Build review - Codex round 7
+
+1. **[P2] Overlapping window-end decisions clear each other’s idle blocker.** `hooks/register.ts:453` unconditionally sets the shared `ending` boolean to false. Hold one window-end decision’s command-list read, open and expire a replacement window, then hold its decision too. Releasing the older decision clears `ending` and schedules an overdue idle handoff while the newer decision remains in flight. Reproduced in memory: `ending === false`, idle owner scheduled, eligibility returns `null`. This violates plan §4 and allows idle dispatch to displace the window-end handoff.  
+   **Fix:** Give window-end decisions ownership tokens and clear `ending` only for the current owner; add an overlapping-decisions barrier test.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted. s.ending is now a count of window-end decisions in flight, each clearing only its own; overlapping-decisions barrier test added (command.list gate in the harness). 199 tests pass.

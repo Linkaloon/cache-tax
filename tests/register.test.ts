@@ -35,7 +35,7 @@ type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: 
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; files?: FsEntry[]; listError?: () => string | null; listGate?: () => Promise<void>; submitGate?: () => Promise<void>; dropHandoff?: string } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; files?: FsEntry[]; listError?: () => string | null; listGate?: () => Promise<void>; cmdGate?: () => Promise<void>; submitGate?: () => Promise<void>; dropHandoff?: string } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -67,7 +67,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.model', () => ({ value: opts.model ?? 'claude-fable-5-1' }))
   on('session.usage', () => ({ value: { startedAt: START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: [] } }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
-  on('command.list', () => ({ value: (opts.commands ?? []).map(name => ({ name, description: '', source: 'plugin' as const })) }))
+  on('command.list', async () => ({ value: (await opts.cmdGate?.(), opts.commands ?? []).map(name => ({ name, description: '', source: 'plugin' as const })) }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('turn.step', async function* ($, e) {
     const u = opts.steps?.shift() ?? null
@@ -2769,6 +2769,32 @@ describe('idle handoff', () => {
     expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
     await clock.advance(50 * MIN)
     expect(args).toEqual(['keepwarm', 'keepwarm'])
+  })
+
+  test('overlapping window-end decisions keep the idle handoff off until the last one is done', async ($, on) => {
+    const gates = [gate(), gate()]
+    let held = 0
+    let hold = false
+    const { clock, args } = await setup($, on, { cmdGate: async () => { if (hold) { hold = false; await gates[held++].wait() } } })
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    hold = true
+    const first = clock.advance(60 * MIN)
+    await gates[0].at
+    await $.command.run(run('keepwarm', '1m'))
+    hold = true
+    const second = clock.advance(MIN)
+    await gates[1].at
+    gates[0].open()
+    await first
+    await flush()
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a window is ending')
+    gates[1].open()
+    await second
+    await flush()
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a window-end handoff is pending')
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
   })
 
   test('a window-end handoff being prepared holds off the idle one', async ($, on) => {

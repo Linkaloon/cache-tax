@@ -128,7 +128,7 @@ export type State = {
   turnSeen: boolean
   idleDone: boolean
   inTurn: boolean
-  ending: boolean
+  ending: number
   windowPreparing: number
   stalled: boolean
   windowPrepToken: number
@@ -446,12 +446,13 @@ async function hasHandoff($: EngineInterface): Promise<boolean> {
 /** A window that ends on a warm cache runs /handoff at the slot its next ping would have taken, while the cache can still be read; otherwise it just stops. */
 async function endWindow($: EngineInterface, s: State, now: number) {
   // Nothing idle is scheduled or sent while the window decides whether it hands off.
-  s.ending = true
+  // A count, not a flag: a newer window can end while an older decision still awaits, and each clears only its own.
+  s.ending++
   let scheduled = false
   try {
     scheduled = await decideWindowHandoff($, s, now)
   } finally {
-    s.ending = false
+    s.ending--
   }
   if (!scheduled) await reconcileIdle($, s)
 }
@@ -496,7 +497,7 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
   if (s.always) return 'always is on'
   if (s.deadline) return 'a keepwarm window is armed'
   if (s.stalled) return 'automatic handoffs are off after a stalled handoff (until restart)'
-  if (s.ending) return 'a window is ending'
+  if (s.ending > 0) return 'a window is ending'
   if (s.handoffAt || s.windowPreparing) return 'a window-end handoff is pending'
   const h = s.handoff
   if (h && !(sched && h.kind === 'idle' && h.idle === sched)) {
@@ -826,7 +827,7 @@ export function freshState(): State {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
-    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: 0, stalled: false, windowPrepToken: 0, idle: null, idleGen: 0,
+    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: 0, windowPreparing: 0, stalled: false, windowPrepToken: 0, idle: null, idleGen: 0,
   }
 }
 
