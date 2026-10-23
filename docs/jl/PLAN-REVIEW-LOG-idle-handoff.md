@@ -203,3 +203,13 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted. An abandoned window preparation that still held its token now reconciles the idle schedule; barrier test added for a turn completing during window preparation. 194 tests pass.
+
+## Build review - Codex round 4
+
+1. **[P2] A superseded idle handoff still prevents the next stretch from being scheduled.** `hooks/register.ts:623` and `hooks/register.ts:687` release obsolete owners without reconciling. Queue an idle handoff, complete a real turn before its submission arrives, then submit the old handoff. Completion cannot schedule while the queued owner exists; admission subsequently refuses and releases it, leaving the new stretch without a timer. The same failure occurs when the old idle handoff is preparing during completion. Both sequences reproduced in memory: eligible state, no owner, no new timer. The latest fix covers window preparation only.  
+   **Fix:** After releasing an obsolete owner, reconcile when a newer real turn has completed, and add preparing/queued regression tests while preserving stalled-handoff suppression.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted. Every path that releases an idle owner without running it (timer block, clock failure, preparation failure or drop, command.run rejection, gate refusal, downstream drop) now reconciles, so a turn that completed meanwhile gets its own idle handoff. A stalled cancelled record still blocks until its refusal, as in jl.1. Tests for a turn during queued and during preparing. Idle refusal wording no longer mentions a window. 196 tests pass.

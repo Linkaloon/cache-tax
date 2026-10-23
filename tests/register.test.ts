@@ -2706,6 +2706,36 @@ describe('idle handoff', () => {
     expect(args).toEqual(['keepwarm'])
   })
 
+  test('a turn while an idle handoff is queued gets its own once the old one is refused', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    await $.turn.complete(turn())
+    expect(await card($)).toBe('handoff     idle handoff on, queued')
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm (idle) skipped, a request came in')
+    await flush()
+    expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm', 'keepwarm'])
+  })
+
+  test('a turn while an idle handoff is preparing gets its own once the old one is abandoned', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { listGate: async () => { if (hold) { hold = false; await g.wait() } } })
+    hold = true
+    const tick = clock.advance(50 * MIN)
+    await g.at
+    await $.turn.complete(turn())
+    g.open()
+    await tick
+    await flush()
+    expect(args).toEqual([])
+    expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
   test('a window-end handoff being prepared holds off the idle one', async ($, on) => {
     const g = gate()
     let hold = false

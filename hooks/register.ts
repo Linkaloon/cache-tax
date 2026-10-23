@@ -509,6 +509,13 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
   return null
 }
 
+/** Releases an owner that will not run, then lets a newer stretch, such as one a turn opened meanwhile, take its slot. */
+function abandonIdle($: EngineInterface, s: State, o: IdleSched) {
+  if (s.idle !== o) return
+  releaseIdle(s, o)
+  void reconcileIdle($, s)
+}
+
 function releaseIdle(s: State, o: IdleSched) {
   if (s.idle !== o) return
   o.timer?.cancel()
@@ -551,12 +558,12 @@ async function fireIdle($: EngineInterface, s: State, sched: IdleSched) {
   try {
     now = await $.clock.now()
   } catch (err) {
-    releaseIdle(s, sched)
+    abandonIdle($, s, sched)
     $.ui.log(`the idle handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
     return
   }
   if (idleBlock(s, now, sched) || sched.state !== 'preparing') {
-    releaseIdle(s, sched)
+    abandonIdle($, s, sched)
     updateStatus($, s, now)
     return
   }
@@ -599,7 +606,7 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
     await dispatch($, s, own)
   } catch (err) {
     // A failed clock, command list or folder read before dispatch frees the idle owner rather than stranding it.
-    if (own.idle) releaseIdle(s, own.idle)
+    if (own.idle) abandonIdle($, s, own.idle)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   } finally {
     // An abandoned window handoff held off any idle schedule meanwhile, such as after a turn that came in; decide it now.
@@ -609,7 +616,7 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
 
 async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
   const { from, offs, windows, idle } = own
-  const drop = () => { if (idle) releaseIdle(s, idle) }
+  const drop = () => { if (idle) abandonIdle($, s, idle) }
   updateStatus($, s, await $.clock.now())
   // One at a time: a record in any phase, a cancelled one included, holds the slot.
   if (s.handoff || !(await hasHandoff($))) return drop()
@@ -639,6 +646,7 @@ async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
     await $.command.run({ command: HANDOFF_COMMAND, args: HANDOFF_ARGS })
   } catch (err) {
     if (s.handoff === h && h.phase !== 'running') release(s, h)
+    if (h.idle) void reconcileIdle($, s)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   }
 }
@@ -678,13 +686,15 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
     : h.phase === 'cancelled' ? 'it was cancelled'
     : h.phase !== 'queued' ? 'one is already running'
     : s.deadline || s.windows !== h.windows ? 'a keepwarm window opened'
-    : s.lastRequestAt !== h.from ? 'a request came in after the window ended'
+    : s.lastRequestAt !== h.from ? (h.kind === 'idle' ? 'a request came in' : 'a request came in after the window ended')
     : s.compacted ? 'the conversation was compacted'
     : isCold(s, now) ? 'the cache went cold'
     : h.kind === 'idle' && h.idle ? idleBlock(s, now, h.idle)
     : null
   if (why) {
     if (h && s.handoff === h && (h.phase === 'queued' || h.phase === 'cancelled')) release(s, h)
+    // A turn that completed while this one waited could not schedule past it; it can now.
+    if (h?.idle) void reconcileIdle($, s)
     const kind = h?.kind === 'idle' ? ' (idle)' : ''
     $.ui.log(`/handoff keepwarm${kind} refused: ${why}`)
     return { drop: `cache-tax: /handoff keepwarm${kind} skipped, ${why}` }
@@ -695,6 +705,7 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
   const r = await next(e)
   if (r.drop !== undefined && s.handoff === h && h!.phase === 'admitted') {
     release(s, h!)
+    if (h!.idle) void reconcileIdle($, s)
     $.ui.log(`/handoff was refused further down: ${r.drop}`)
   }
   return r
