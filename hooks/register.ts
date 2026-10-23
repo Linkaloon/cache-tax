@@ -130,6 +130,7 @@ export type State = {
   idleDone: boolean
   inTurn: boolean
   ending: boolean
+  windowPreparing: boolean
   idle: IdleSched | null
   idleGen: number
 }
@@ -465,10 +466,16 @@ async function decideWindowHandoff($: EngineInterface, s: State, now: number): P
   // A window opened, an off, a compaction or a timer set while the command list was read owns the schedule now.
   if (s.tick !== tick || s.offs !== offs || s.deadline || s.pending || s.compacted) return false
   s.handoffAt = at
+  const windows = s.windows
+  // Every cancel or new timer moves the tick, so a callback delivered after either is not this schedule's.
+  const mine = s.tick
   s.pending = $.clock.after(Math.max(1000, at - now), () => {
+    if (s.tick !== mine) return
     s.pending = null
     s.handoffAt = 0
-    void handoff($, s, { kind: 'window', from, offs: s.offs, windows: s.windows, idle: null })
+    // Holds off the idle handoff until this one is sent or abandoned.
+    s.windowPreparing = true
+    void handoff($, s, { kind: 'window', from, offs, windows, idle: null })
   })
   updateStatus($, s, now)
   return true
@@ -487,7 +494,7 @@ export function idleBlock(s: State, now: number, sched?: IdleSched): string | nu
   if (s.always) return 'always is on'
   if (s.deadline) return 'a keepwarm window is armed'
   if (s.ending) return 'a window is ending'
-  if (s.handoffAt) return 'a window-end handoff is pending'
+  if (s.handoffAt || s.windowPreparing) return 'a window-end handoff is pending'
   const h = s.handoff
   if (h && !(sched && h.kind === 'idle' && h.idle === sched)) {
     return h.phase === 'cancelled' ? 'a cancelled handoff holds the slot (after a stall, until restart)' : `a handoff is ${h.phase}`
@@ -574,6 +581,18 @@ type HandoffOwner = { kind: 'window' | 'idle'; from: number; offs: number; windo
 
 // The caller owns the dispatch: a window's timer passes the off and window counts as it fired, the idle owner its own.
 async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
+  try {
+    await dispatch($, s, own)
+  } catch (err) {
+    // A failed clock, command list or folder read before dispatch frees the idle owner rather than stranding it.
+    if (own.idle) releaseIdle(s, own.idle)
+    $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    if (own.kind === 'window') s.windowPreparing = false
+  }
+}
+
+async function dispatch($: EngineInterface, s: State, own: HandoffOwner) {
   const { from, offs, windows, idle } = own
   const drop = () => { if (idle) releaseIdle(s, idle) }
   updateStatus($, s, await $.clock.now())
@@ -598,6 +617,8 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
     updateStatus($, s, now)
   }
   h.timers.push($.clock.after(HANDOFF_START_MS, () => { void startOverdue($, s, h.token) }))
+  // Sent or abandoned from here on: the record holds the slot.
+  if (own.kind === 'window') s.windowPreparing = false
   try {
     // Resolves alike whether the submission was admitted or dropped, so only a rejection says anything here.
     await $.command.run({ command: HANDOFF_COMMAND, args: HANDOFF_ARGS })
@@ -767,7 +788,7 @@ export function freshState(): State {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
-    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, idle: null, idleGen: 0,
+    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, windowPreparing: false, idle: null, idleGen: 0,
   }
 }
 
@@ -864,6 +885,10 @@ export const register: Register = on => {
     // A resumed or cleared conversation is not the one a ping in flight was sent for.
     outdate(s)
     if (e.source === 'clear') {
+      // Before any await: nothing idle may go out against the conversation being cleared.
+      cancelQueued(s)
+      invalidateIdle(s)
+      s.turnSeen = false
       await stop($, s, null)
       s.stopped = null
       resetForClear(s)
@@ -887,17 +912,21 @@ export const register: Register = on => {
 
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
-    const now = await $.clock.now()
+    // The switch and off take effect before any await: a timer due, a read queued or a dispatch in flight sees them.
     if (words[0] === 'idle-handoff' || words[0] === 'idle') {
       if (words[1] !== 'on' && words[1] !== 'off') return { text: '/keepwarm idle-handoff takes on or off' }
-      // Synchronous, before any await: a read already queued, or a timer due, sees the new revision.
-      s.idleRev++
-      s.idleHandoff = words[1] === 'on'
-      if (!s.idleHandoff) invalidateIdle(s)
-      const want = s.idleHandoff
+      const want = words[1] === 'on'
+      // A real change bumps the revision, so a read already queued or an owner already out yields to it; repeating the current value refuses nothing.
+      if (want !== s.idleHandoff) {
+        s.idleRev++
+        s.idleHandoff = want
+        if (!want) invalidateIdle(s)
+      }
+      // Enqueued before any await, so writes land in the order the commands came.
+      const write = idleOp(s, () => want ? $.store.delete(KEY_IDLE) : $.store.set(KEY_IDLE, false))
       let failed = ''
       try {
-        await idleOp(s, () => want ? $.store.delete(KEY_IDLE) : $.store.set(KEY_IDLE, false))
+        await write
       } catch (err) {
         failed = err instanceof Error ? err.message : String(err)
       }
@@ -915,6 +944,7 @@ export const register: Register = on => {
       await stop($, s, null, true)
       return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
     }
+    const now = await $.clock.now()
     if (words[0] === 'always') {
       s.always = true
       await $.store.set(KEY_ALWAYS, true)

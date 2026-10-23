@@ -2298,6 +2298,8 @@ describe('idle handoff', () => {
   type Engine = Parameters<TestBody>[0]
   const own: PromptSubmitInput = { text: '/handoff keepwarm', wait: false, origin: { kind: 'plugin', name: 'cache-tax' }, command: { name: 'handoff', args: 'keepwarm' } }
   const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  // Hook calls settle across real macrotasks; manually fired timers need this rather than microtask flushing.
+  const settle = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
   const gate = () => {
     let open = () => {}
     let reached = () => {}
@@ -2533,8 +2535,102 @@ describe('idle handoff', () => {
     await $.turn.complete(turn())
     now += 70 * MIN
     for (const t of timers.splice(0)) t()
-    await flush()
+    await settle()
     expect(args).toEqual([])
+  })
+
+  test('stale idle timers and repeated reconciliation leave exactly one dispatch', async ($, on) => {
+    let now = START
+    const timers: Array<() => void> = []
+    on('clock.now', () => ({ value: now }))
+    // Cancellation is ignored here, so every timer ever set fires: only the current owner's may act.
+    on('clock.after', () => new Promise<{ value: void }>(r => { timers.push(() => r({ value: undefined })) }))
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    world(on, [], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await Promise.all([1, 2, 3].map(() => $.command.run(run('keepwarm', 'idle-handoff on'))))
+    expect(timers.length).toBe(4)
+    now += 50 * MIN
+    for (const t of timers.splice(0)) t()
+    await settle()
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('reconciliation while preparing or queued leaves the owner and its gate standing', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args, w } = await setup($, on, { listGate: async () => { if (hold) { hold = false; await g.wait() } } })
+    hold = true
+    const tick = clock.advance(50 * MIN)
+    await g.at
+    expect(await card($)).toBe('handoff     idle handoff on, preparing')
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    g.open()
+    await tick
+    expect(args).toEqual(['keepwarm'])
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    expect((await $.prompt.submit(own)).drop).toBe(undefined)
+    const id = await startTurn($)
+    await $.turn.complete(turn({ turnId: id }))
+    expect(w.logs.some(l => l.startsWith('/handoff turn finished'))).toBe(true)
+  })
+
+  test('a late dispatch whose submission arrives after the 59-minute cutoff is refused', async ($, on) => {
+    let now = START
+    const timers: Array<() => void> = []
+    on('clock.now', () => ({ value: now }))
+    on('clock.after', () => new Promise<{ value: void }>(r => { timers.push(() => r({ value: undefined })) }))
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    world(on, [], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    // A host that woke late: the timer runs at 57m30s, inside the cutoff, and the submission lands after it.
+    now += 57.5 * MIN
+    for (const t of timers.splice(0)) t()
+    await settle()
+    expect(args).toEqual(['keepwarm'])
+    now += 1.7 * MIN
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm (idle) skipped, too close to the cache going cold')
+  })
+
+  test('a timer due during completion bookkeeping sends nothing, and one schedule follows', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { store: new Map(), storeGate: async (op, key) => { if (hold && op === 'get' && key === 'idleHandoff') { hold = false; await g.wait() } } })
+    await clock.advance(49 * MIN)
+    hold = true
+    const done = $.turn.complete(turn())
+    await g.at
+    await clock.advance(2 * MIN)
+    expect(args).toEqual([])
+    g.open()
+    await done
+    await clock.advance(47 * MIN)
+    expect(args).toEqual([])
+    await clock.advance(MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a window-end handoff being prepared holds off the idle one', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args, w } = await setup($, on, { listGate: async () => { if (hold) { hold = false; await g.wait() } } })
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    hold = true
+    const tick = clock.advance(100 * MIN)
+    await g.at
+    await $.command.run(run('keepwarm', 'idle-handoff off'))
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a window-end handoff is pending')
+    g.open()
+    await tick
+    await flush()
+    expect(args).toEqual(['keepwarm'])
+    expect(w.logs.some(l => l.startsWith('idle handoff:'))).toBe(false)
   })
 
   test('a completion read queued behind an on write does not undo a newer off', async ($, on) => {

@@ -149,3 +149,28 @@ No files were modified.
 VERDICT: APPROVED
 
 Converged: APPROVED in round 5 of 5. Build by Claude, approved in advance by Jeremy ("build it as proposed after getting codex to approve").
+
+## Build review - Codex round 1 (diff 8e2bea7)
+
+1. **[P1] Idle off takes effect after an await.** `hooks/register.ts:890` awaits the clock before incrementing `idleRev` or disabling idle handoff. While that await is held, a due handoff can dispatch and pass admission despite the off command already entering the handler. Concurrent switch commands can also enqueue writes out of invocation order, contrary to plan §8.  
+   **Fix:** Process idle switch state, revision and write enqueueing before the first await.
+
+2. **[P1] `/clear` leaves idle handoffs eligible during cleanup.** `hooks/register.ts:867` awaits `stop()` before `resetForClear()` cancels the idle owner. During its store awaits, an idle timer can dispatch and be admitted against the old conversation. `outdate()` does not protect idle ownership.  
+   **Fix:** Cancel queued handoffs and invalidate idle ownership synchronously before awaiting clear cleanup.
+
+3. **[P1] A stale window callback adopts current ownership.** `hooks/register.ts:468` unconditionally clears `pending` and `handoffAt`, then captures current `offs` and `windows`. A cancelled callback delivered after off or a replacement window can erase the replacement schedule and validate itself against the newer counters. Plan §5 requires captured ownership.  
+   **Fix:** Capture ownership when scheduling and reject stale callbacks before clearing any state.
+
+4. **[P2] Idle handoff can displace a window handoff during preparation.** `hooks/register.ts:469` clears the window’s pending marker before `handoff()` awaits the clock, command list and directory listing. During those awaits, an idle-on command can schedule an overdue idle handoff. If it dispatches first, the window handoff fails the shared-slot check, changing the promised window-end behaviour.  
+   **Fix:** Retain a window preparation owner that blocks idle eligibility until dispatch or abandonment.
+
+5. **[P2] Preparation failures can strand idle ownership permanently.** `hooks/register.ts:579` through `584` execute outside the dispatch `try`. A rejected clock, command-list or cwd operation leaves `s.idle.state === 'preparing'`; subsequent reconciliations immediately return, disabling idle handoffs until explicit invalidation. This violates plan §5’s release-on-failure requirement.  
+   **Fix:** Catch preparation failures and release the matching idle owner before returning.
+
+6. **[P2] Required ownership barrier tests are missing.** `tests/register.test.ts:2297` lacks the approved tests for stale callbacks, concurrent reconciliations across the clock await, reconciliation overlapping `scheduled → preparing`, reconciliation during queued ownership, and window-end decision/completion bookkeeping barriers. The delayed-timer test at line 2524 also does not test admission after the 59-minute cutoff.  
+   **Fix:** Add the barrier tests specified in plan §11, particularly tests 18, 22, 26, 28, 29, 31 and 32.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted all six. Switch and off now act before the first await, writes enqueued in command order, and a repeated value no longer bumps the revision (1). /clear cancels and invalidates synchronously (2). Window callback checks its tick and uses ownership captured at scheduling (3). windowPreparing blocks the idle handoff until the window handoff is sent or abandoned (4). Preparation errors release the idle owner and are logged (5). Barrier tests added for stale callbacks and concurrent reconciliation, reconciliation while preparing and queued, the 59-minute cutoff at admission, completion bookkeeping, and window preparation (6). 190 tests pass.
