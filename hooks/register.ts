@@ -18,6 +18,9 @@ const HANDOFF_ARGS = 'keepwarm'
 const PLUGIN_NAME = 'cache-tax'
 const HANDOFF_START_MS = 3 * 60 * 1000
 const HANDOFF_FINISH_MS = 20 * 60 * 1000
+const IDLE_HANDOFF_MS = 50 * 60 * 1000
+const IDLE_HANDOFF_TOKENS = 200000
+const KEY_IDLE = 'idleHandoff'
 const KEEPWARM_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - keepwarm_handover\.md$/
 const ANY_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - (keepwarm_)?handover\.md$/
 
@@ -63,6 +66,8 @@ type GuardMode = 'refuse' | 'warn'
 // or the start deadline came; kept so the gate refuses it if it still arrives.
 export type Handoff = {
   token: number
+  kind: 'window' | 'idle'
+  idle: IdleSched | null
   phase: 'queued' | 'admitted' | 'running' | 'cancelled'
   ambiguous: boolean
   from: number
@@ -71,6 +76,19 @@ export type Handoff = {
   before: Set<string> | null
   turnId: string | null
   timers: Array<{ cancel: () => void }>
+}
+
+// The idle handoff's owner, from its timer to its turn's end. Only state moves, and only forward; the rest is
+// what the stretch looked like when it was scheduled, so anything that changed since refuses it.
+export type IdleSched = {
+  gen: number
+  from: number
+  windows: number
+  offs: number
+  idleRev: number
+  at: number
+  state: 'scheduled' | 'preparing' | 'queued' | 'admitted' | 'running'
+  timer: { cancel: () => void } | null
 }
 
 export type State = {
@@ -104,6 +122,16 @@ export type State = {
   inFlight: boolean
   stepWrites: { usd: number; priced: boolean } | null
   stepCost: { usd: number; priced: boolean } | null
+  idleHandoff: boolean
+  idleRev: number
+  idleQ: Promise<void>
+  ctxLive: boolean
+  turnSeen: boolean
+  idleDone: boolean
+  inTurn: boolean
+  ending: boolean
+  idle: IdleSched | null
+  idleGen: number
 }
 
 function priceOf(model: string | null, promptTokens: number): [number, number, number] | null {
@@ -194,7 +222,12 @@ export function resetForClear(s: State) {
   s.waitForTurn = false
   s.stepWrites = null
   s.stepCost = null
+  s.ctxLive = false
+  s.turnSeen = false
+  s.idleDone = false
+  s.inTurn = false
   cancelQueued(s)
+  invalidateIdle(s)
   outdate(s)
   disarm(s)
 }
@@ -206,6 +239,7 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   if (typeof e.seconds_since_last_response === 'number') s.lastRequestAt = now - e.seconds_since_last_response * 1000
   if (typeof e.model === 'string') s.lastModel = e.model
   s.compacted = false
+  s.ctxLive = false
   if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
   const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
@@ -217,6 +251,22 @@ function fmtClock(ms: number): string {
 }
 
 function statusText(s: State, now: number): string | undefined {
+  const base = keepwarmText(s, now)
+  const idle = idleText(s)
+  if (!idle) return base
+  return base ? `${base} · ${idle}` : idle
+}
+
+/** The idle owner's appointment while it is still to come, then its phase; never a time that has passed. */
+function idleText(s: State): string {
+  const o = s.idle
+  if (!o) return ''
+  if (o.state === 'scheduled') return `idle handoff at ${fmtClock(o.at)}`
+  if (s.handoff?.idle === o && s.handoff.phase === 'cancelled') return 'idle handoff cancelled, waiting for its refusal'
+  return `idle handoff ${o.state}`
+}
+
+function keepwarmText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
   if (s.handoffAt) return `keepwarm window ended · handoff at ${fmtClock(s.handoffAt)}`
   if (!s.deadline) return undefined
@@ -393,18 +443,117 @@ async function hasHandoff($: EngineInterface): Promise<boolean> {
 
 /** A window that ends on a warm cache runs /handoff at the slot its next ping would have taken, while the cache can still be read; otherwise it just stops. */
 async function endWindow($: EngineInterface, s: State, now: number) {
+  // Nothing idle is scheduled or sent while the window decides whether it hands off.
+  s.ending = true
+  let scheduled = false
+  try {
+    scheduled = await decideWindowHandoff($, s, now)
+  } finally {
+    s.ending = false
+  }
+  if (!scheduled) await reconcileIdle($, s)
+}
+
+async function decideWindowHandoff($: EngineInterface, s: State, now: number): Promise<boolean> {
   const from = s.lastRequestAt
   const at = from + s.every
   const warm = from > 0 && !s.compacted && !isCold(s, now) && at < from + TTL_MS
   const offs = s.offs
   await stop($, s, null)
   const tick = s.tick
-  if (!warm || !(await hasHandoff($))) return
+  if (!warm || !(await hasHandoff($))) return false
   // A window opened, an off, a compaction or a timer set while the command list was read owns the schedule now.
-  if (s.tick !== tick || s.offs !== offs || s.deadline || s.pending || s.compacted) return
+  if (s.tick !== tick || s.offs !== offs || s.deadline || s.pending || s.compacted) return false
   s.handoffAt = at
-  s.pending = $.clock.after(Math.max(1000, at - now), () => { void handoff($, s, from) })
+  s.pending = $.clock.after(Math.max(1000, at - now), () => {
+    s.pending = null
+    s.handoffAt = 0
+    void handoff($, s, { kind: 'window', from, offs: s.offs, windows: s.windows, idle: null })
+  })
   updateStatus($, s, now)
+  return true
+}
+
+/** Why no idle handoff may be scheduled or sent now, or null when it may. With `sched`, also whether that owner still stands. */
+export function idleBlock(s: State, now: number, sched?: IdleSched): string | null {
+  if (sched) {
+    if (s.idle !== sched) return 'superseded'
+    if (s.lastRequestAt !== sched.from) return 'a request came in'
+    if (s.windows !== sched.windows) return 'a window opened'
+    if (s.offs !== sched.offs) return 'keepwarm off'
+    if (s.idleRev !== sched.idleRev) return 'switch changed'
+  }
+  if (!s.idleHandoff) return 'off'
+  if (s.always) return 'always is on'
+  if (s.deadline) return 'a keepwarm window is armed'
+  if (s.ending) return 'a window is ending'
+  if (s.handoffAt) return 'a window-end handoff is pending'
+  const h = s.handoff
+  if (h && !(sched && h.kind === 'idle' && h.idle === sched)) {
+    return h.phase === 'cancelled' ? 'a cancelled handoff holds the slot (after a stall, until restart)' : `a handoff is ${h.phase}`
+  }
+  if (!s.turnSeen) return 'waiting for a turn in this session'
+  if (s.compacted) return 'compacted'
+  if (s.inTurn) return 'a turn is in progress'
+  if (s.idleDone) return 'done this stretch'
+  if (!s.ctxLive) return 'context size unknown'
+  if (s.ctx < IDLE_HANDOFF_TOKENS) return 'context under 200k'
+  if (!s.lastRequestAt || now >= s.lastRequestAt + TTL_MS - MIN_PING_MS) return 'too close to the cache going cold'
+  return null
+}
+
+function releaseIdle(s: State, o: IdleSched) {
+  if (s.idle !== o) return
+  o.timer?.cancel()
+  o.timer = null
+  s.idle = null
+}
+
+/** An off, a switch off, /clear, compaction or a new window: a scheduled or preparing owner goes, a queued one is cancelled for the gate to refuse, an admitted or running one is left alone. */
+function invalidateIdle(s: State) {
+  const o = s.idle
+  if (!o) return
+  if (o.state === 'scheduled' || o.state === 'preparing') releaseIdle(s, o)
+  else if (o.state === 'queued' && s.handoff?.idle === o && s.handoff.phase === 'queued') s.handoff.phase = 'cancelled'
+}
+
+/** Sets, moves or removes the idle timer. Never touches an owner past scheduled, nor any window timer. */
+async function reconcileIdle($: EngineInterface, s: State) {
+  if (s.idle && s.idle.state !== 'scheduled') return
+  const prev = s.idle
+  const gen = ++s.idleGen
+  const now = await $.clock.now()
+  // A later call, or the timer moving the owner to preparing, owns it now; from here to the assignment nothing awaits.
+  if (s.idleGen !== gen || s.idle !== prev || (s.idle && s.idle.state !== 'scheduled')) return
+  const why = idleBlock(s, now)
+  if (prev) releaseIdle(s, prev)
+  const at = s.lastRequestAt + IDLE_HANDOFF_MS
+  if (!why && at < s.lastRequestAt + TTL_MS - MIN_PING_MS) {
+    const sched: IdleSched = { gen, from: s.lastRequestAt, windows: s.windows, offs: s.offs, idleRev: s.idleRev, at, state: 'scheduled', timer: null }
+    sched.timer = $.clock.after(Math.max(1000, at - now), () => { void fireIdle($, s, sched) })
+    s.idle = sched
+  }
+  updateStatus($, s, now)
+}
+
+async function fireIdle($: EngineInterface, s: State, sched: IdleSched) {
+  if (s.idle !== sched || sched.state !== 'scheduled') return
+  sched.state = 'preparing'
+  sched.timer = null
+  const now = await $.clock.now()
+  if (idleBlock(s, now, sched) || sched.state !== 'preparing') {
+    releaseIdle(s, sched)
+    updateStatus($, s, now)
+    return
+  }
+  await handoff($, s, { kind: 'idle', from: sched.from, offs: sched.offs, windows: sched.windows, idle: sched })
+}
+
+/** Runs preference reads and writes one at a time; a failure is the caller's and never blocks the next. */
+function idleOp<T>(s: State, fn: () => Promise<T>): Promise<T> {
+  const p = s.idleQ.then(fn)
+  s.idleQ = p.then(() => {}, () => {})
+  return p
 }
 
 /** Whether a handoff for the window that ended at `from` may still go: no window since, no request since, the cache warm. */
@@ -421,22 +570,33 @@ async function handoverNames($: EngineInterface, dir: string): Promise<Set<strin
   }
 }
 
-async function handoff($: EngineInterface, s: State, from: number) {
-  s.pending = null
-  s.handoffAt = 0
-  const offs = s.offs
-  // A window opened since, even one already over, means the person came back.
-  const windows = s.windows
+type HandoffOwner = { kind: 'window' | 'idle'; from: number; offs: number; windows: number; idle: IdleSched | null }
+
+// The caller owns the dispatch: a window's timer passes the off and window counts as it fired, the idle owner its own.
+async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
+  const { from, offs, windows, idle } = own
+  const drop = () => { if (idle) releaseIdle(s, idle) }
   updateStatus($, s, await $.clock.now())
   // One at a time: a record in any phase, a cancelled one included, holds the slot.
-  if (s.handoff || !(await hasHandoff($))) return
+  if (s.handoff || !(await hasHandoff($))) return drop()
   const dir = await $.session.cwd()
   const before = await handoverNames($, dir)
   const now = await $.clock.now()
   // Checked after the last await, and the record set below with none in between.
-  if (s.handoff || s.offs !== offs || !stillDue(s, from, windows, now)) return
-  const h: Handoff = { token: ++s.handoffToken, phase: 'queued', ambiguous: false, from, windows, dir, before, turnId: null, timers: [] }
+  const due = idle ? !s.handoff && idle.state === 'preparing' && idleBlock(s, now, idle) === null
+    : !s.handoff && s.offs === offs && stillDue(s, from, windows, now)
+  if (!due) {
+    drop()
+    if (idle) updateStatus($, s, now)
+    return
+  }
+  const h: Handoff = { token: ++s.handoffToken, kind: own.kind, idle, phase: 'queued', ambiguous: false, from, windows, dir, before, turnId: null, timers: [] }
   s.handoff = h
+  if (idle) {
+    idle.state = 'queued'
+    $.ui.log(`idle handoff: running /handoff keepwarm (context ${fmtTok(s.ctx)}, idle ${fmtDuration(now - from)})`)
+    updateStatus($, s, now)
+  }
   h.timers.push($.clock.after(HANDOFF_START_MS, () => { void startOverdue($, s, h.token) }))
   try {
     // Resolves alike whether the submission was admitted or dropped, so only a rejection says anything here.
@@ -451,6 +611,7 @@ function release(s: State, h: Handoff) {
   for (const t of h.timers) t.cancel()
   h.timers = []
   if (s.handoff === h) s.handoff = null
+  if (h.idle) releaseIdle(s, h.idle)
 }
 
 /** An off, /clear or compaction stops a handoff not yet through the gate; one admitted or running can no longer be stopped. */
@@ -484,14 +645,17 @@ async function admit($: EngineInterface, s: State, e: PromptSubmitInput, next: (
     : s.lastRequestAt !== h.from ? 'a request came in after the window ended'
     : s.compacted ? 'the conversation was compacted'
     : isCold(s, now) ? 'the cache went cold'
+    : h.kind === 'idle' && h.idle ? idleBlock(s, now, h.idle)
     : null
   if (why) {
     if (h && s.handoff === h && (h.phase === 'queued' || h.phase === 'cancelled')) release(s, h)
-    $.ui.log(`/handoff keepwarm refused: ${why}`)
-    return { drop: `cache-tax: /handoff keepwarm skipped, ${why}` }
+    const kind = h?.kind === 'idle' ? ' (idle)' : ''
+    $.ui.log(`/handoff keepwarm${kind} refused: ${why}`)
+    return { drop: `cache-tax: /handoff keepwarm${kind} skipped, ${why}` }
   }
   // Admitted before next: the engine starts the turn while next is still pending.
   h!.phase = 'admitted'
+  if (h!.idle) h!.idle.state = 'admitted'
   const r = await next(e)
   if (r.drop !== undefined && s.handoff === h && h!.phase === 'admitted') {
     release(s, h!)
@@ -558,6 +722,7 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
   s.every = every
   s.deadline = deadline
   s.windows++
+  invalidateIdle(s)
   s.stopped = null
   if (every === PING_AFTER_MS) await $.store.delete(everyKey(s))
   else await $.store.set(everyKey(s), every)
@@ -584,7 +749,11 @@ function card(s: State, now: number): string {
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? 'off until the next turn, which arms 6h00m (always)' : 'off (/keepwarm to arm it for 6h00m)'
-  lines.push(`keepwarm    ${s.deadline || s.handoffAt ? (statusText(s, now) ?? '').replace(/^keepwarm /, s.deadline ? 'on, ' : '') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
+  lines.push(`keepwarm    ${s.deadline || s.handoffAt ? (keepwarmText(s, now) ?? '').replace(/^keepwarm /, s.deadline ? 'on, ' : '') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
+  const idleWhy = idleBlock(s, now)
+  lines.push(`handoff     idle handoff ${!s.idleHandoff ? 'off (/keepwarm idle-handoff on)'
+    : s.idle ? (s.idle.state === 'scheduled' ? `on, due ${fmtClock(s.idle.at)}` : `on, ${idleText(s).replace(/^idle handoff /, '')}`)
+    : `on, not due: ${idleWhy ?? 'not scheduled yet'}`}`)
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   lines.push(`guard       ${s.guard === 'refuse' ? 'refuse once (/cache-tax guard warn to only show the price)' : 'warn only (/cache-tax guard refuse to be stopped once)'}`)
@@ -598,6 +767,7 @@ export function freshState(): State {
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
+    idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: false, idle: null, idleGen: 0,
   }
 }
 
@@ -661,14 +831,15 @@ export const register: Register = on => {
     s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
     s.guard = savedGuard === 'warn' ? 'warn' : 'refuse'
     s.always = (await $.store.get(KEY_ALWAYS)) === true
+    s.idleHandoff = (await $.store.get(KEY_IDLE)) !== false
     // Always means a fresh default window every session, whatever the last one left behind.
     if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
     const usage = await $.session.usage()
     if (usage.context.tokens) s.ctx = usage.context.tokens
     await $.command.register({
       name: 'keepwarm',
-      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always, off, or status (cache-tax)',
-      argumentHint: '[6h | always | off | status]',
+      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always, off, status, or idle-handoff on|off (cache-tax)',
+      argumentHint: '[6h | always | off | status | idle-handoff on|off]',
       immediate: true,
     })
     await $.command.register({
@@ -702,6 +873,7 @@ export const register: Register = on => {
       // A window armed while this handler awaited lost its timer to resetForClear; arm it again.
       else if (s.deadline) await arm($, s)
       else updateStatus($, s, await $.clock.now())
+      await reconcileIdle($, s)
       return r
     }
     const line = seedFromResume(s, e, await $.clock.now())
@@ -716,8 +888,29 @@ export const register: Register = on => {
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const now = await $.clock.now()
+    if (words[0] === 'idle-handoff' || words[0] === 'idle') {
+      if (words[1] !== 'on' && words[1] !== 'off') return { text: '/keepwarm idle-handoff takes on or off' }
+      // Synchronous, before any await: a read already queued, or a timer due, sees the new revision.
+      s.idleRev++
+      s.idleHandoff = words[1] === 'on'
+      if (!s.idleHandoff) invalidateIdle(s)
+      const want = s.idleHandoff
+      let failed = ''
+      try {
+        await idleOp(s, () => want ? $.store.delete(KEY_IDLE) : $.store.set(KEY_IDLE, false))
+      } catch (err) {
+        failed = err instanceof Error ? err.message : String(err)
+      }
+      await reconcileIdle($, s)
+      const what = want ? `idle handoff on: with no keepwarm window, /handoff keepwarm runs once after ${fmtDuration(IDLE_HANDOFF_MS)} idle in a conversation of ${fmtTok(IDLE_HANDOFF_TOKENS)} tokens or more`
+        : 'idle handoff off'
+      return { text: failed ? `${what}, for this session only: saving it failed (${failed})` : what }
+    }
     if (words[0] === 'off') {
       cancelQueued(s)
+      // An explicit off ends this stretch's idle handoff too; the next turn with usage brings it back.
+      s.idleDone = true
+      invalidateIdle(s)
       const wasAlways = s.always
       await stop($, s, null, true)
       return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
@@ -735,7 +928,7 @@ export const register: Register = on => {
     }
     if (words[0] !== 'status') {
       const window = parseDuration(words[0])
-      if (!window) return { text: 'keepwarm takes a window such as 6h or 90m, or always, off, or status' }
+      if (!window) return { text: 'keepwarm takes a window such as 6h or 90m, or always, off, status, or idle-handoff on|off' }
       // "every 2m" is a testing knob and lasts only for the window it was given with.
       let every = PING_AFTER_MS
       if (words[1] === 'every') {
@@ -791,8 +984,10 @@ export const register: Register = on => {
   // The first main-loop turn after admission is the handoff's.
   on('turn.start', async ($, e, next) => {
     const h = s.handoff
+    if (!e.agentId) s.inTurn = true
     if (!e.agentId && h?.phase === 'admitted') {
       h.phase = 'running'
+      if (h.idle) h.idle.state = 'running'
       h.turnId = e.turnId
       h.timers.push($.clock.after(HANDOFF_FINISH_MS, () => { void finishOverdue($, s, h.token) }))
     }
@@ -825,6 +1020,8 @@ export const register: Register = on => {
     // step falls back to the count at completion.
     const offs = s.turnOffs ?? s.offs
     s.turnOffs = null
+    // Held through the bookkeeping below, so an idle timer that fires meanwhile sends nothing.
+    s.inTurn = true
     const now = await $.clock.now()
     // A sleeping host may deliver this turn before the expired window's timer.
     if (s.deadline && now >= s.deadline) await stop($, s, null)
@@ -855,6 +1052,8 @@ export const register: Register = on => {
       const write = u.cache_creation_input_tokens
       const live = (await $.session.usage()).context.tokens
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + write
+      // Only the engine's live figure counts for the idle handoff's size floor, never the summed fallback.
+      s.ctxLive = Boolean(live && live > 0)
       const full = prev > 20000 && write >= 0.5 * prev
       if (full || s.coldWritePending) {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
@@ -876,7 +1075,23 @@ export const register: Register = on => {
       release(s, h)
       await reportHandoff($, s, h, e, steps)
     }
+    // Another session's switch takes effect from here; a local switch issued since this read was queued wins.
+    const rev = s.idleRev
+    try {
+      await idleOp(s, async () => {
+        const v = await $.store.get(KEY_IDLE)
+        if (s.idleRev === rev) s.idleHandoff = v !== false
+      })
+    } catch {
+      // A failed read keeps the local value.
+    }
+    s.turnSeen = true
+    // The handoff's own turn ends its stretch; a real turn starts a new one, unless an off came during it.
+    if (handoffTurn) s.idleDone = true
+    else if (e.usage && s.offs === offs) s.idleDone = false
+    s.inTurn = false
     await arm($, s)
+    await reconcileIdle($, s)
     return r
   })
 
@@ -885,11 +1100,15 @@ export const register: Register = on => {
     if (!e.agentId) {
       s.compacted = true
       cancelQueued(s)
+      invalidateIdle(s)
       s.ctx = 0
+      s.ctxLive = false
+      s.turnSeen = false
       s.ackedAt = 0
       outdate(s)
       disarm(s)
       await arm($, s)
+      await reconcileIdle($, s)
     }
     return r
   })

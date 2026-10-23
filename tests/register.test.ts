@@ -1077,7 +1077,7 @@ describe('keepwarm input', () => {
       world(on, [])
       await $.session.start(session)
       const r = await $.command.run(run('keepwarm', args))
-      expect(r.text).toBe('keepwarm takes a window such as 6h or 90m, or always, off, or status')
+      expect(r.text).toBe('keepwarm takes a window such as 6h or 90m, or always, off, status, or idle-handoff on|off')
     })
   }
 
@@ -2291,5 +2291,294 @@ describe('keepwarm handover', () => {
     const w = world(on, [], { files: [file('2026-10-19_0900 - handover.md', 10, 'file', 5), file('2026-10-20_1450 - keepwarm_handover.md', 10, 'file', 9), file('2026-10-21_0000 - handover.md', 10, 'dir', 99), file('handover.md', 10, 'file', 100)] })
     await $.session.start(session)
     expect(w.logs).toContain('last handover in this folder: 2026-10-20_1450 - keepwarm_handover.md')
+  })
+})
+
+describe('idle handoff', () => {
+  type Engine = Parameters<TestBody>[0]
+  const own: PromptSubmitInput = { text: '/handoff keepwarm', wait: false, origin: { kind: 'plugin', name: 'cache-tax' }, command: { name: 'handoff', args: 'keepwarm' } }
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const gate = () => {
+    let open = () => {}
+    let reached = () => {}
+    const at = new Promise<void>(r => { reached = r })
+    const opened = new Promise<void>(r => { open = r })
+    return { wait: async () => { reached(); await opened }, at, open: () => open() }
+  }
+  let ids = 0
+  const startTurn = async ($: Engine) => { const turnId = 'i' + ++ids; await $.turn.start({ text: '', turnId }); return turnId }
+  const card = async ($: Engine) => String((await $.command.run(run('cache-tax', ''))).text).split('\n').find(l => l.startsWith('handoff')) ?? ''
+
+  // A 250k live conversation, handoff listed, no window: the first turn lands at START, so the slot is START + 50m.
+  async function setup($: Engine, on: On, opts: Parameters<typeof world>[2] & { noTurn?: boolean } = {}) {
+    const clock = mock.clock(on, { now: START })
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    const live = opts.live ?? { tokens: 250000 }
+    const w = world(on, Array(10).fill(warm), { commands: ['handoff'], ...opts, live })
+    await $.session.start(session)
+    if (!opts.noTurn) await $.turn.complete(turn())
+    return { clock, args, w, live }
+  }
+
+  test('runs /handoff keepwarm once at 50 idle minutes, and again only after a real turn', async ($, on) => {
+    const { clock, args, w } = await setup($, on)
+    expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
+    expect(w.status.at(-1)).toMatch(/^idle handoff at \d\d:\d\d$/)
+    await clock.advance(49 * MIN)
+    expect(args).toEqual([])
+    await clock.advance(MIN)
+    expect(args).toEqual(['keepwarm'])
+    expect(w.logs).toContain('idle handoff: running /handoff keepwarm (context 250k, idle 50m)')
+    expect(await card($)).toBe('handoff     idle handoff on, queued')
+    await $.prompt.submit(own)
+    const id = await startTurn($)
+    expect(await card($)).toBe('handoff     idle handoff on, running')
+    await $.turn.complete(turn({ turnId: id }))
+    expect(w.logs.some(l => l.startsWith('/handoff turn finished'))).toBe(true)
+    expect(await card($)).toBe('handoff     idle handoff on, not due: done this stretch')
+    await clock.advance(3 * HOUR)
+    expect(args.length).toBe(1)
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(args.length).toBe(2)
+    expect(w.forks.length).toBe(0)
+  })
+
+  for (const [name, opts, reason] of [
+    ['under 200k of live context', { live: { tokens: 150000 } }, 'context under 200k'],
+    ['a context size that is only the summed fallback', { live: {} }, 'context size unknown'],
+  ] as const) {
+    test(`never runs with ${name}`, async ($, on) => {
+      const { clock, args } = await setup($, on, opts)
+      expect(await card($)).toBe(`handoff     idle handoff on, not due: ${reason}`)
+      await clock.advance(2 * HOUR)
+      expect(args).toEqual([])
+    })
+  }
+
+  test('never runs when /handoff is not listed', async ($, on) => {
+    const { clock, args, w } = await setup($, on, { commands: [] })
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+    expect(w.logs.some(l => l.startsWith('idle handoff:'))).toBe(false)
+    expect(await card($)).toBe('handoff     idle handoff on, not due: too close to the cache going cold')
+  })
+
+  test('the switch turns it off and on, and persists across sessions', async ($, on) => {
+    const store = new Map<string, unknown>()
+    const { clock, args } = await setup($, on, { store })
+    await clock.advance(10 * MIN)
+    expect((await $.command.run(run('keepwarm', 'idle-handoff off'))).text).toBe('idle handoff off')
+    expect(store.get('idleHandoff')).toBe(false)
+    expect(await card($)).toBe('handoff     idle handoff off (/keepwarm idle-handoff on)')
+    await clock.advance(30 * MIN)
+    expect((await $.command.run(run('keepwarm', 'idle on'))).text).toMatch(/^idle handoff on: /)
+    expect(store.has('idleHandoff')).toBe(false)
+    await clock.advance(10 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    expect((await $.command.run(run('keepwarm', 'idle maybe'))).text).toBe('/keepwarm idle-handoff takes on or off')
+  })
+
+  test('the switch read at session start', async ($, on) => {
+    const store = new Map<string, unknown>([['idleHandoff', false]])
+    const { clock, args } = await setup($, on, { store })
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
+  test('always on and an armed window leave it to the window', async ($, on) => {
+    const { clock, args, w } = await setup($, on)
+    await $.command.run(run('keepwarm', '90m'))
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a keepwarm window is armed')
+    await clock.advance(55 * MIN)
+    expect(args).toEqual([])
+    expect(w.forks.length).toBe(1)
+    await $.command.run(run('keepwarm', 'always'))
+    await $.turn.complete(turn())
+    expect(await card($)).toBe('handoff     idle handoff on, not due: always is on')
+  })
+
+  test('a window that ends warm still hands off as a window, once', async ($, on) => {
+    const { clock, args, w } = await setup($, on)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(100 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    expect(w.logs.some(l => l.startsWith('idle handoff:'))).toBe(false)
+    const id = (await $.prompt.submit(own), await startTurn($))
+    await $.turn.complete(turn({ turnId: id }))
+    await clock.advance(3 * HOUR)
+    expect(args.length).toBe(1)
+  })
+
+  test('a window stopped by a cold ping, then a turn, schedules the idle handoff', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    const w = world(on, [{ read: 0, write: 200000 }], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '90m'))
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.status.at(-1)).toMatch(/^keepwarm stopped: /)
+    await $.turn.complete(turn())
+    expect(w.status.at(-1)).toMatch(/^keepwarm stopped: .* · idle handoff at \d\d:\d\d$/)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a prompt before the slot moves it to 50 minutes after the new turn', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await clock.advance(49 * MIN)
+    await $.turn.complete(turn())
+    await clock.advance(11 * MIN)
+    expect(args).toEqual([])
+    await clock.advance(39 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('a long main turn holds it, and its completion schedules afresh', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await clock.advance(10 * MIN)
+    const id = await startTurn($)
+    await clock.advance(55 * MIN)
+    expect(args).toEqual([])
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a turn is in progress')
+    await $.turn.complete(turn({ turnId: id, durationMs: 55 * MIN }))
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('/keepwarm off ends this stretch\'s idle handoff; the next turn brings it back', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await clock.advance(30 * MIN)
+    await $.command.run(run('keepwarm', 'off'))
+    expect(await card($)).toBe('handoff     idle handoff on, not due: done this stretch')
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
+  test('/keepwarm off during the completion of a turn wins over that turn', async ($, on) => {
+    const store = new Map<string, unknown>()
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { store, storeGate: async (op, key) => { if (hold && op === 'get' && key === 'idleHandoff') await g.wait() } })
+    hold = true
+    const done = $.turn.complete(turn())
+    await g.at
+    hold = false
+    await $.command.run(run('keepwarm', 'off'))
+    g.open()
+    await done
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
+  test('compaction, /clear and a resume with no turn schedule nothing', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    expect(await card($)).toBe('handoff     idle handoff on, not due: waiting for a turn in this session')
+    await clock.advance(2 * HOUR)
+    await $.turn.complete(turn())
+    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(2 * HOUR)
+    await $.classic.SessionStart({ source: 'resume', seconds_since_last_response: 60, context_tokens: 300000 })
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
+  test('/keepwarm off while the dispatch awaits the folder listing refuses it', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args, w } = await setup($, on, { listGate: async () => { if (hold) await g.wait() } })
+    hold = true
+    const tick = clock.advance(50 * MIN)
+    await g.at
+    hold = false
+    await $.command.run(run('keepwarm', 'off'))
+    g.open()
+    await tick
+    await flush()
+    expect(args).toEqual([])
+    expect(w.logs.some(l => l.startsWith('idle handoff:'))).toBe(false)
+    expect(await card($)).toBe('handoff     idle handoff on, not due: done this stretch')
+  })
+
+  test('the gate refuses an idle handoff after the switch went off, or while another turn runs', async ($, on) => {
+    const { clock, w } = await setup($, on)
+    await clock.advance(50 * MIN)
+    await $.command.run(run('keepwarm', 'idle-handoff off'))
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm (idle) skipped, it was cancelled')
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    await startTurn($)
+    expect((await $.prompt.submit(own)).drop).toBe('cache-tax: /handoff keepwarm (idle) skipped, a turn is in progress')
+    expect(w.logs).toContain('/handoff keepwarm (idle) refused: a turn is in progress')
+  })
+
+  test('a timer woken after the 59-minute cutoff sends nothing', async ($, on) => {
+    let now = START
+    const timers: Array<() => void> = []
+    on('clock.now', () => ({ value: now }))
+    on('clock.after', () => new Promise<{ value: void }>(r => { timers.push(() => r({ value: undefined })) }))
+    const args: string[] = []
+    on('command.run', { command: 'handoff' }, ($, e) => { args.push(String(e.args)); return { text: '' } })
+    world(on, [], { commands: ['handoff'], live: { tokens: 250000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    now += 70 * MIN
+    for (const t of timers.splice(0)) t()
+    await flush()
+    expect(args).toEqual([])
+  })
+
+  test('a completion read queued behind an on write does not undo a newer off', async ($, on) => {
+    const store = new Map<string, unknown>()
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { store, storeGate: async (op, key) => { if (hold && op === 'delete' && key === 'idleHandoff') { hold = false; await g.wait() } } })
+    await $.command.run(run('keepwarm', 'idle-handoff off'))
+    hold = true
+    const onCmd = $.command.run(run('keepwarm', 'idle-handoff on'))
+    await g.at
+    const done = $.turn.complete(turn())
+    await flush()
+    const offCmd = $.command.run(run('keepwarm', 'idle-handoff off'))
+    await flush()
+    g.open()
+    await Promise.all([onCmd, done, offCmd])
+    expect(store.get('idleHandoff')).toBe(false)
+    expect(await card($)).toBe('handoff     idle handoff off (/keepwarm idle-handoff on)')
+    await clock.advance(2 * HOUR)
+    expect(args).toEqual([])
+  })
+
+  test('a failed save is reported and does not block the next one', async ($, on) => {
+    const store = new Map<string, unknown>()
+    let fail = true
+    await setup($, on, { store, storeGate: async (op, key) => { if (fail && op === 'set' && key === 'idleHandoff') { fail = false; throw new Error('disk full') } } })
+    // The harness reports a hook that threw in its own words; the reply carries whatever the store said.
+    expect((await $.command.run(run('keepwarm', 'idle-handoff off'))).text).toMatch(/^idle handoff off, for this session only: saving it failed \(.+\)$/)
+    expect(await card($)).toBe('handoff     idle handoff off (/keepwarm idle-handoff on)')
+    expect((await $.command.run(run('keepwarm', 'idle-handoff off'))).text).toBe('idle handoff off')
+    expect(store.get('idleHandoff')).toBe(false)
+  })
+
+  test('a window-end handoff in flight blocks the idle one, and the switch leaves it alone', async ($, on) => {
+    const { clock, args } = await setup($, on)
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    await clock.advance(70 * MIN)
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a window-end handoff is pending')
+    await $.command.run(run('keepwarm', 'idle-handoff off'))
+    await $.command.run(run('keepwarm', 'idle-handoff on'))
+    await clock.advance(30 * MIN)
+    expect(args).toEqual(['keepwarm'])
+    expect(await card($)).toBe('handoff     idle handoff on, not due: a handoff is queued')
   })
 })
