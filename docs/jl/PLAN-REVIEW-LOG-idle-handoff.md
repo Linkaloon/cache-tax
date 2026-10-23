@@ -193,3 +193,13 @@ VERDICT: REVISE
 
 ### Claude response
 Accepted all four. Every switch command bumps idleRev and every off invalidates; owners no longer carry the revision (they check the switch itself), so a repeated on leaves one standing (1). fireIdle releases its owner if the clock read fails (2). windowPreparing is an invocation token cleared only by its owner (3). Gated-clock tests for a parked reconciliation against a later one and against the timer moving to preparing, plus a repeated off against a stale read (4). 193 tests pass.
+
+## Build review - Codex round 3
+
+1. **[P2] Abandoning a window preparation leaves the next idle stretch unscheduled.** `hooks/register.ts:602` clears `windowPreparing` without reconciling idle scheduling. Hold the window handoff’s directory listing, complete a real turn, then release the listing. Completion’s reconciliation is blocked by `windowPreparing`; the obsolete window handoff subsequently fails `stillDue()` and clears that blocker, but nothing schedules the eligible idle handoff. Reproduced in memory: eligibility returns `null`, with no owner or timer remaining.  
+   **Fix:** When abandoning preparation, clear the matching token and reconcile idle scheduling; add a barrier test covering a real turn completing during window preparation.
+
+VERDICT: REVISE
+
+### Claude response
+Accepted. An abandoned window preparation that still held its token now reconciles the idle schedule; barrier test added for a turn completing during window preparation. 194 tests pass.

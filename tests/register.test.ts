@@ -2687,6 +2687,25 @@ describe('idle handoff', () => {
     expect(args).toEqual(['keepwarm'])
   })
 
+  test('a turn during an abandoned window preparation still gets its idle handoff', async ($, on) => {
+    const g = gate()
+    let hold = false
+    const { clock, args } = await setup($, on, { listGate: async () => { if (hold) { hold = false; await g.wait() } } })
+    await $.command.run(run('keepwarm', '1h'))
+    await $.turn.complete(turn())
+    hold = true
+    const tick = clock.advance(100 * MIN)
+    await g.at
+    await $.turn.complete(turn())
+    g.open()
+    await tick
+    await flush()
+    expect(args).toEqual([])
+    expect(await card($)).toMatch(/^handoff {5}idle handoff on, due \d\d:\d\d$/)
+    await clock.advance(50 * MIN)
+    expect(args).toEqual(['keepwarm'])
+  })
+
   test('a window-end handoff being prepared holds off the idle one', async ($, on) => {
     const g = gate()
     let hold = false

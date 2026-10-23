@@ -586,8 +586,11 @@ async function handoverNames($: EngineInterface, dir: string): Promise<Set<strin
 
 type HandoffOwner = { kind: 'window' | 'idle'; from: number; offs: number; windows: number; idle: IdleSched | null; prep?: number }
 
-function endPreparing(s: State, own: HandoffOwner) {
-  if (own.prep && s.windowPreparing === own.prep) s.windowPreparing = 0
+/** Clears this invocation's preparation marker; true when it still held it. */
+function endPreparing(s: State, own: HandoffOwner): boolean {
+  if (!own.prep || s.windowPreparing !== own.prep) return false
+  s.windowPreparing = 0
+  return true
 }
 
 // The caller owns the dispatch: a window's timer passes the off and window counts as it fired, the idle owner its own.
@@ -599,7 +602,8 @@ async function handoff($: EngineInterface, s: State, own: HandoffOwner) {
     if (own.idle) releaseIdle(s, own.idle)
     $.ui.log(`the handoff did not run, ${err instanceof Error ? err.message : String(err)}`)
   } finally {
-    endPreparing(s, own)
+    // An abandoned window handoff held off any idle schedule meanwhile, such as after a turn that came in; decide it now.
+    if (endPreparing(s, own)) await reconcileIdle($, s)
   }
 }
 
