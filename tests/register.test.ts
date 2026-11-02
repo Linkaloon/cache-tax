@@ -35,15 +35,20 @@ type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: 
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; files?: FsEntry[]; listError?: () => string | null; listGate?: () => Promise<void>; cmdGate?: () => Promise<void>; submitGate?: () => Promise<void>; dropHandoff?: string } = {}) {
-  if (opts.store) {
-    const store = opts.store
+const KEY_ALWAYS_T = 'always'
+
+function world(on: On, forkAnswers: ForkAnswer[], opts: { alwaysDefault?: boolean; store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; files?: FsEntry[]; listError?: () => string | null; listGate?: () => Promise<void>; cmdGate?: () => Promise<void>; submitGate?: () => Promise<void>; dropHandoff?: string } = {}) {
+  {
+    const store = opts.store ?? new Map<string, unknown>()
+    // Always is on by default (jl.3). Most tests were written for the old default, so an unset switch reads
+    // as off unless the test asks for the real default.
+    const read = (key: string) => key === KEY_ALWAYS_T && !store.has(key) && !opts.alwaysDefault ? false : store.get(key)
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
-    on('store.get', async ($, e) => { const value = store.get(e.key); await opts.storeGate?.('get', e.key); return { value } })
+    on('store.get', async ($, e) => { const value = read(e.key); await opts.storeGate?.('get', e.key); return { value } })
     on('store.set', async ($, e) => { await opts.storeGate?.('set', e.key); store.set(e.key, e.value); return { value: undefined } })
     on('store.delete', async ($, e) => { await opts.storeGate?.('delete', e.key); store.delete(e.key); return { value: undefined } })
     on('store.keys', () => ({ value: [...store.keys()] }))
-  } else mock.store(on, {})
+  }
   const reads = { theme: 0, env: 0 }
   on('env.get', ($, e) => { reads.env++; return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
   on('config.list', () => {
@@ -669,25 +674,77 @@ describe('keepwarm', () => {
     expect(w.forks.length).toBe(0)
   })
 
-  test('with always on, the handoff turn does not roll the window into another handoff six hours later', async ($, on) => {
+  test('with always on, the handoff turn does not roll the window into another handoff twelve hours later', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const runs = handoffs(on)
     const w = world(on, Array(20).fill(warm), { commands: ['handoff'] })
     await $.session.start(session)
     await $.command.run(run('keepwarm', 'always'))
     await $.turn.complete(turn())
-    await clock.advance(7 * HOUR)
+    await clock.advance(12 * HOUR)
     expect(runs.length).toBe(1)
     const forks = w.forks.length
     // The handoff's own turn completes with usage, as a real one would.
     await handoffTurn($)
-    await clock.advance(13 * HOUR)
+    await clock.advance(25 * HOUR)
     expect(runs.length).toBe(1)
     expect(w.forks.length).toBe(forks)
     // The person's next turn rolls always again as before.
     await $.prompt.submit(prompt('back'))
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toMatch(/^keepwarm 6h00m left/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 11h50m left before the handoff/)
+  })
+
+  test('with always on, the handoff runs ten minutes before the 12-hour deadline, measured from the last turn', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const runs = handoffs(on)
+    const w = world(on, Array(30).fill(warm), { commands: ['handoff'] })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always'))
+    await $.turn.complete(turn())
+    // A later turn moves the deadline: 12 hours from it, so the handoff is due 11h50m after it.
+    await clock.advance(2 * HOUR)
+    await $.turn.complete(turn())
+    await clock.advance(11 * HOUR + 49 * MIN)
+    expect(runs.length).toBe(0)
+    const forks = w.forks.length
+    expect(forks).toBeGreaterThan(10)
+    await clock.advance(1 * MIN + 2000)
+    expect(runs.length).toBe(1)
+    // No ping after the handoff, and nothing more before the deadline or after it.
+    await clock.advance(3 * HOUR)
+    expect(runs.length).toBe(1)
+    expect(w.forks.length).toBe(forks)
+  })
+
+  test('with nothing stored, every session starts a 12-hour window on its own (jl.3 default)', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, alwaysDefault: true })
+    await $.session.start(session)
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · waiting for the first turn')
+  })
+
+  test('/keepwarm off stops only this session; its turns stop rolling, and the next session still starts 12 hours', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, Array(5).fill(warm), { store, alwaysDefault: true })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const off = await $.command.run(run('keepwarm', 'off'))
+    expect(off.text).toBe('keepwarm is off for this session; new sessions still start 12h00m (/keepwarm always off turns that off)')
+    expect(store.has('always')).toBe(false)
+    await $.turn.complete(turn())
+    expect(store.has('deadline:S1')).toBe(false)
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(0)
+    // An arming command brings this session back.
+    await $.command.run(run('keepwarm', ''))
+    expect(store.get('deadline:S1')).toBe(START + 2 * HOUR + 12 * HOUR)
+    // A new session starts its own window regardless.
+    await $.session.start(session)
+    expect(w.status.at(-1)).toMatch(/^keepwarm 11h50m left before the handoff/)
   })
 
   test('the every knob lasts one window only', async ($, on) => {
@@ -713,25 +770,25 @@ describe('keepwarm', () => {
     expect(w.forks.length).toBe(3)
   })
 
-  test('a bare /keepwarm arms six hours', async ($, on) => {
+  test('a bare /keepwarm arms twelve hours', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [warm])
     await $.session.start(session)
     const r = await $.command.run(run('keepwarm', ''))
-    expect(r.text).toMatch(/^keepwarm on for 6h00m, a ping 50m after each idle stretch/)
+    expect(r.text).toMatch(/^keepwarm on for 12h00m, a ping 50m after each idle stretch/)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · ping in 50m')
+    expect(w.status.at(-1)).toBe('keepwarm 12h00m left · ping in 50m')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
   })
 
-  test('always is remembered, arms every session start, and off ends it for good', async ($, on) => {
+  test('always is remembered, arms every session start, and always off ends it for good', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true], ['deadline:S1', START - MIN], ['every:S1', MIN]])
     const w = world(on, [warm], { store })
     await $.session.start(session)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · waiting for the first turn')
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · waiting for the first turn')
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
     expect(store.has('every:S1')).toBe(false)
     await $.turn.complete(turn())
     await clock.advance(1 * MIN)
@@ -739,10 +796,10 @@ describe('keepwarm', () => {
     await clock.advance(49 * MIN)
     expect(w.forks.length).toBe(1)
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/keepwarm    on, 5h10m left · ping in 50m · last ping read 200k \$0\.05 \(always\)/)
-    const off = await $.command.run(run('keepwarm', 'off'))
-    expect(off.text).toBe('keepwarm is off, and always is off for every session from its next turn')
-    expect(store.has('always')).toBe(false)
+    expect(card.text).toMatch(/keepwarm    on, 11h00m left before the handoff · ping in 50m · last ping read 200k \$0\.05 \(always\)/)
+    const off = await $.command.run(run('keepwarm', 'always off'))
+    expect(off.text).toBe('keepwarm always is off: new sessions no longer start a window (/keepwarm always turns it back on)')
+    expect(store.get('always')).toBe(false)
     expect(w.status.at(-1)).toBe(undefined)
   })
 
@@ -752,10 +809,10 @@ describe('keepwarm', () => {
     const w = world(on, [], { store })
     await $.session.start(session)
     const r = await $.command.run(run('keepwarm', 'always'))
-    expect(r.text).toMatch(/^keepwarm always on: every session stays warm until 6h00m after its last turn/)
+    expect(r.text).toMatch(/^keepwarm always on: every session stays warm until 12h00m after its last turn/)
     expect(store.get('always')).toBe(true)
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · waiting for the first turn')
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · waiting for the first turn')
   })
 
   test('always rolls the window forward with each turn, so a long session never outlives it', async ($, on) => {
@@ -763,11 +820,11 @@ describe('keepwarm', () => {
     const store = new Map<string, unknown>([['always', true]])
     const w = world(on, [warm, warm], { store })
     await $.session.start(session)
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
     // A turn five and a half hours in: a fixed window would end 30m later, before the first ping.
     await clock.advance(5 * HOUR + 30 * MIN)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 11 * HOUR + 30 * MIN)
+    expect(store.get('deadline:S1')).toBe(START + 17 * HOUR + 30 * MIN)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
     await clock.advance(50 * MIN)
@@ -841,16 +898,16 @@ describe('keepwarm', () => {
     await $.turn.complete(turn())
     await clock.advance(15 * 24 * HOUR)
     const r = await $.command.run(run('keepwarm', ''))
-    expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn')
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · cold now, first ping 50m after the next turn')
+    expect(r.text).toBe('keepwarm on for 12h00m. The cache is cold now, so the first ping comes 50m after the next turn')
+    expect(w.status.at(-1)).toBe('keepwarm 12h00m left · cold now, first ping 50m after the next turn')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/keepwarm    on, 4h59m left · cold now, first ping 50m after the next turn/)
+    expect(card.text).toMatch(/keepwarm    on, 10h59m left · cold now, first ping 50m after the next turn/)
     await $.turn.complete(turn())
-    expect(w.status.at(-1)).toBe('keepwarm 4h59m left · ping in 50m')
+    expect(w.status.at(-1)).toBe('keepwarm 10h59m left · ping in 50m')
     await clock.advance(49 * MIN)
     expect(w.forks.length).toBe(0)
     await clock.advance(1 * MIN)
@@ -868,11 +925,11 @@ describe('keepwarm', () => {
     // The test kit cannot raise classic.SessionStart, so the cold state comes from the turn above and a second start arms the switch over it.
     store.set('always', true)
     await $.session.start(session)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · cold now, first ping 50m after the next turn')
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · cold now, first ping 50m after the next turn')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     const r = await $.command.run(run('keepwarm', 'always'))
-    expect(r.text).toBe('keepwarm always on: every session stays warm until 6h00m after its last turn; /keepwarm off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn')
+    expect(r.text).toBe('keepwarm always on: every session stays warm until 12h00m after its last turn; /keepwarm always off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn')
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     await $.turn.complete(turn())
@@ -980,7 +1037,8 @@ describe('store per session', () => {
     await $.command.run(run('keepwarm', 'off'))
     expect(store.has('deadline:mine')).toBe(false)
     expect(store.has('every:mine')).toBe(false)
-    expect(store.has('always')).toBe(false)
+    // A plain off is for this session only; the shared always switch stays.
+    expect(store.get('always')).toBe(true)
     expect(store.get('deadline:other')).toBe(START + HOUR)
     expect(store.get('every:other')).toBe(MIN)
     expect(store.get('guard')).toBe('warn')
@@ -1102,8 +1160,8 @@ describe('always after /clear', () => {
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear' })
     expect(store.has('deadline:S1')).toBe(false)
-    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · waiting for the first turn')
+    expect(store.get('deadline:S2')).toBe(START + 12 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · waiting for the first turn')
     await $.turn.complete(turn())
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
@@ -1259,8 +1317,8 @@ describe('stale and late ping results', () => {
     await $.classic.SessionStart({ source: 'clear' })
     g.release()
     await settle()
-    expect(store.get('deadline:S2')).toBe(START + 50 * MIN + 6 * HOUR)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · waiting for the first turn')
+    expect(store.get('deadline:S2')).toBe(START + 50 * MIN + 12 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · waiting for the first turn')
   })
 
   test('nothing to fork that lands after a turn does not hold the next ping', async ($, on) => {
@@ -1674,7 +1732,7 @@ describe('/clear overlapping /keepwarm', () => {
   })
 })
 
-describe('always covers any break up to six hours', () => {
+describe('always covers any break up to twelve hours', () => {
   const alwaysOn = () => new Map<string, unknown>([['always', true]])
 
   test('a window that stopped comes back on the next turn', async ($, on) => {
@@ -1686,13 +1744,13 @@ describe('always covers any break up to six hours', () => {
     await clock.advance(50 * MIN)
     expect(w.status.at(-1)).toMatch(/^keepwarm stopped: the ping read 0/)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 50 * MIN + 6 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 50 * MIN + 12 * HOUR)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(2)
     expect(w.status.at(-1)).toMatch(/ping in 50m · last ping read 200k/)
   })
 
-  test('a shorter window and a testing period give way to six hours at 50m on the next turn', async ($, on) => {
+  test('a shorter window and a testing period give way to twelve hours at 50m on the next turn', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const store = alwaysOn()
     const w = world(on, [warm], { store })
@@ -1701,7 +1759,7 @@ describe('always covers any break up to six hours', () => {
     await $.command.run(run('keepwarm', '90m every 2m'))
     expect(store.get('every:S1')).toBe(2 * MIN)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
     expect(store.has('every:S1')).toBe(false)
     await clock.advance(49 * MIN)
     expect(w.forks.length).toBe(0)
@@ -1721,8 +1779,8 @@ describe('always covers any break up to six hours', () => {
     now += 91 * MIN
     await $.turn.complete(turn())
     expect(store.has('every:S1')).toBe(false)
-    expect(store.get('deadline:S1')).toBe(now + 6 * HOUR)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · ping in 50m')
+    expect(store.get('deadline:S1')).toBe(now + 12 * HOUR)
+    expect(w.status.at(-1)).toBe('keepwarm 11h50m left before the handoff · ping in 50m')
   })
 
   test('the window rolls in the conversation after /clear too', async ($, on) => {
@@ -1735,7 +1793,7 @@ describe('always covers any break up to six hours', () => {
     await $.classic.SessionStart({ source: 'clear' })
     await clock.advance(5 * HOUR)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S2')).toBe(START + 11 * HOUR)
+    expect(store.get('deadline:S2')).toBe(START + 17 * HOUR)
   })
 
   test('without always a turn never moves the deadline', async ($, on) => {
@@ -1780,7 +1838,7 @@ describe('/keepwarm off during a rolling turn', () => {
     await finishing
     await settle()
     expect(store.has('deadline:S1')).toBe(false)
-    expect(store.has('always')).toBe(false)
+    expect(store.get('always')).toBe(true)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
     await clock.advance(2 * HOUR)
     expect(w.forks.length).toBe(0)
@@ -1798,7 +1856,7 @@ describe('always, from the PR review', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const r = await $.command.run(run('keepwarm', '48h every 2m'))
-    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m$/)
+    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 12h00m at one ping per 50m$/)
     await $.turn.complete(turn())
     expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
     expect(store.has('every:S1')).toBe(false)
@@ -1830,13 +1888,13 @@ describe('always, from the PR review', () => {
     expect(w.forks.length).toBe(before)
   })
 
-  test('the cold-write receipt prints with always on, and the guard promises six hours', async ($, on) => {
+  test('the cold-write receipt prints with always on, and the guard promises twelve hours', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [], { store: alwaysOn() })
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
-    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/keepwarm will then hold the cache for 6h00m\./)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/keepwarm will then hold the cache for 12h00m\./)
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
     expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($4.00).')
@@ -1863,7 +1921,7 @@ describe('always, from the PR review', () => {
     store.delete('always')
     await clock.advance(5 * HOUR)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 12 * HOUR)
   })
 
   test('/keepwarm off that lands while the roll reads the clock wins', async ($, on) => {
@@ -1967,7 +2025,7 @@ describe('the shared always switch across a turn', () => {
     store.set('always', true)
     await clock.advance(HOUR)
     await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 8 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 14 * HOUR)
   })
 })
 

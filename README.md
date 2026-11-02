@@ -26,7 +26,7 @@ claude plugin install cache-tax@claude-code-mods
 
 Restart Claude Code or run `/reload-plugins` in an open session. No early-access flag is needed. If you set `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` previously, remove it; current Claude Code ignores it.
 
-In a warm session, run `/keepwarm` to arm six hours. Use `/keepwarm 90m` for a shorter window, or `/keepwarm off` to stop.
+In a warm session, run `/keepwarm` to arm twelve hours. Use `/keepwarm 90m` for a shorter window, or `/keepwarm off` to stop.
 
 **Check the main cache lifetime.** Included subscription usage defaults to one hour. API-key, usage-credit and cloud-provider sessions default to five minutes, so set [`promptCacheTtl`](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself) to `"1h"` for those billing paths. A 50-minute timer cannot protect a five-minute main cache. See [Limits](#limits) for the fork evidence.
 
@@ -40,9 +40,9 @@ In a warm session, run `/keepwarm` to arm six hours. Use `/keepwarm 90m` for a s
 
 A detected cold write automatically arms at least three hours of keepwarm, six with `always` on, and prints what it cost. `/cache-tax` shows the current cache estimate, warming window and this session's cold-write tally.
 
-Windows belong to individual sessions. An already-cold session waits for your next turn before pinging, and so does a window restored after Claude Code restarts, until the new process has a turn to fork. A ping refused by a busy API (429, 529, 5xx) is retried after 1, 2 and 4 minutes while it can still land before the cache goes cold. With `always` on, each of your turns that reaches the cache leaves at least six hours of window at the default period, so any break up to six hours stays warm however long the session runs. The same turn brings back a window that stopped, stretches a shorter one to six hours and resets a testing period; a longer window you set stays. `/keepwarm off` in any session stops every session rolling from its next turn. A window ends at its deadline; `/keepwarm off` also cancels it and clears the always setting.
+Windows belong to individual sessions. An already-cold session waits for your next turn before pinging, and so does a window restored after Claude Code restarts, until the new process has a turn to fork. A ping refused by a busy API (429, 529, 5xx) is retried after 1, 2 and 4 minutes while it can still land before the cache goes cold. With `always` on, each of your turns that reaches the cache leaves at least twelve hours of window at the default period, so any break up to twelve hours stays warm however long the session runs. The same turn brings back a window that stopped, stretches a shorter one to twelve hours and resets a testing period; a longer window you set stays. In this fork (jl.3) `always` is on by default, so every new session starts a twelve-hour window without being asked. `/keepwarm off` stops only the session it is typed in, until a window is armed there again; `/keepwarm always off` turns the default off for every session.
 
-**When a window ends warm:** if a slash command named exactly `handoff` exists, the mod waits for the slot the next ping would have taken and runs `/handoff keepwarm` instead, while the cache can still be read. The `keepwarm` argument tells the skill nobody is at the keyboard. The row above the prompt shows `window ended · handoff at HH:MM` until then. Any turn, `/keepwarm off` or a new window cancels it. A cold or just-compacted cache gets no handoff, and without the command the window ends as before.
+**When a window ends warm:** if a slash command named exactly `handoff` exists, the mod waits for the slot the next ping would have taken and runs `/handoff keepwarm` instead, while the cache can still be read. The `keepwarm` argument tells the skill nobody is at the keyboard. The row above the prompt shows `window ended · handoff at HH:MM` until then. With `always` on (jl.3), the window instead stops pinging ten minutes before its deadline and runs `/handoff keepwarm` then, 11h50m after your last turn, while the last ping still holds the cache. Any turn, `/keepwarm off` or a new window cancels it. A cold or just-compacted cache gets no handoff, and without the command the window ends as before.
 
 **Idle handoff, in place of idle compaction (jl.2):** with no keepwarm window armed and `always` off, a conversation whose live context is 200,000 tokens or more gets one `/handoff keepwarm` after 50 idle minutes, while the cache is still warm. It runs once per idle stretch: the handoff's own turn starts no new one, and your next turn with usage does. `/keepwarm off` skips it for the rest of the current stretch. `/keepwarm idle-handoff off` turns it off for every session, and `on` turns it back on. The row shows `idle handoff at HH:MM` until it runs, and the `/cache-tax` card's `handoff` line says when it is due or why it is not. Set `"idleCompaction": false` in `~/.claude/settings.json`. Otherwise Claude Code compacts the conversation at about 54 minutes, and compaction cancels an idle handoff that is scheduled or queued; one already admitted or running at minute 50 continues alongside. Each idle handoff is one unattended turn. The cache goes cold an hour after it, so coming back costs a rewrite unless you start a fresh session from the handover.
 
@@ -64,12 +64,13 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 
 ## Commands
 
-    /keepwarm               keep warm for six hours
+    /keepwarm               keep warm for twelve hours
     /keepwarm 90m           keep warm for a window of your own (also 2h30m, 6h)
-    /keepwarm always        keep every session warm until six hours after its last turn, remembered across sessions
+    /keepwarm always        keep every session warm until twelve hours after its last turn, handing off ten minutes before, remembered across sessions
     /keepwarm 6h every 2m   pinging every two minutes; a testing knob, 1m to 59m, forgotten after this window (with always on, at your next turn)
     /keepwarm status        the warming window, next ping and last receipt
-    /keepwarm off           stop, forget the window, and turn always off
+    /keepwarm off           stop this session only; new sessions still start twelve hours
+    /keepwarm always off    stop starting a window in new sessions (always is on by default in jl.3)
     /keepwarm idle-handoff off|on   the idle handoff after 50 minutes with no window, remembered across sessions
     /cache-tax              the card
     /cache-tax guard warn   show the price and send (the hook's default)

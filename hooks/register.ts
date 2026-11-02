@@ -6,7 +6,9 @@ const PING_AFTER_MS = 50 * 60 * 1000
 const MIN_PING_MS = 60 * 1000
 const MAX_RETRIES = 3
 const AUTO_WARM_MS = 3 * 60 * 60 * 1000
-const DEFAULT_WINDOW_MS = 6 * 60 * 60 * 1000
+const DEFAULT_WINDOW_MS = 12 * 60 * 60 * 1000
+// With always on, the window-end handoff runs this long before the deadline, while the last ping still holds the cache.
+const HANDOFF_LEAD_MS = 10 * 60 * 1000
 const BIG_TOKENS = 50000
 const PING_PROMPT = 'Reply with the single word: warm'
 const KEY_DEADLINE = 'deadline'
@@ -96,6 +98,8 @@ export type State = {
   deadline: number
   every: number
   always: boolean
+  // /keepwarm off in this session: always stops rolling here until a window is armed again. New sessions are unaffected.
+  sessionOff: boolean
   lastRequestAt: number
   lastModel: string | null
   ctx: number
@@ -279,12 +283,17 @@ function keepwarmText(s: State, now: number): string | undefined {
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
     : ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}`
-  return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
+  return `keepwarm ${fmtDuration(endAt(s) - now)} left${s.always ? ' before the handoff' : ''}${nextText}${pingText}`
 }
 
 function updateStatus($: EngineInterface, s: State, now: number) {
   if (s.hasBand) $.ui.invalidate('ui.render')
   else $.ui.status(statusText(s, now))
+}
+
+/** When the window stops pinging: with always on, ten minutes before the deadline, so the handoff runs inside the window. */
+function endAt(s: State): number {
+  return s.always ? s.deadline - HANDOFF_LEAD_MS : s.deadline
 }
 
 /** Cancels the timer. Every new timer is set right after this, so the tick also says the schedule changed. */
@@ -336,7 +345,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   disarm(s)
   await $.store.delete(deadlineKey(s))
   await $.store.delete(everyKey(s))
-  if (forgetAlways) await $.store.delete(KEY_ALWAYS)
+  if (forgetAlways) await $.store.set(KEY_ALWAYS, false)
   updateStatus($, s, await $.clock.now())
 }
 
@@ -354,18 +363,18 @@ async function arm($: EngineInterface, s: State) {
   // from this line to the assignment below nothing awaits.
   disarm(s)
   s.retries = 0
-  if (now >= s.deadline) return endWindow($, s, now)
+  if (now >= endAt(s)) return endWindow($, s, now)
   // A cold window still needs expiry cleanup, but must not send a model request.
   if (s.lastRequestAt && !s.compacted && !isCold(s, now)) {
     const untilCold = s.lastRequestAt + TTL_MS - now
     // Waiting for a turn sends nothing, but wakes when the cache goes cold so the row says so.
-    if (s.waitForTurn) s.pending = $.clock.after(Math.min(s.deadline - now, untilCold), () => { void arm($, s) })
+    if (s.waitForTurn) s.pending = $.clock.after(Math.min(endAt(s) - now, untilCold), () => { void arm($, s) })
     else {
-      const delay = Math.min(s.deadline - now, untilCold, Math.max(1000, s.lastRequestAt + s.every - now))
+      const delay = Math.min(endAt(s) - now, untilCold, Math.max(1000, s.lastRequestAt + s.every - now))
       s.pending = $.clock.after(delay, () => { void ping($, s) })
     }
   } else {
-    s.pending = $.clock.after(s.deadline - now, () => { void arm($, s) })
+    s.pending = $.clock.after(endAt(s) - now, () => { void arm($, s) })
   }
   updateStatus($, s, now)
 }
@@ -381,7 +390,7 @@ async function ping($: EngineInterface, s: State) {
   // One fork at a time: the one already out re-arms when it settles. Checked after the await, and set
   // below with no await in between, so two timers can never both send.
   if (s.inFlight) return
-  if (now >= s.deadline) return arm($, s)
+  if (now >= endAt(s)) return arm($, s)
   if (isCold(s, now)) return arm($, s)
   if (s.compacted || s.waitForTurn || !s.lastRequestAt) return arm($, s)
   // A request since this timer was set moved the clock; schedule from it.
@@ -412,7 +421,7 @@ async function ping($: EngineInterface, s: State) {
     // A busy or failing API is usually brief; retry while a ping can still land a minute before the cache goes cold.
     if (reply.reason === 'api-error' && (reply.status === null || reply.status === 429 || reply.status >= 500)) {
       const wait = MIN_PING_MS * 2 ** s.retries
-      if (s.retries < MAX_RETRIES && at + wait < Math.min(s.deadline, s.lastRequestAt + TTL_MS - MIN_PING_MS)) {
+      if (s.retries < MAX_RETRIES && at + wait < Math.min(endAt(s), s.lastRequestAt + TTL_MS - MIN_PING_MS)) {
         s.retries++
         s.retryReason = reason
         // Replaces any timer set while the fork was out, such as a window extension's, so only the retry fires.
@@ -459,7 +468,8 @@ async function endWindow($: EngineInterface, s: State, now: number) {
 
 async function decideWindowHandoff($: EngineInterface, s: State, now: number): Promise<boolean> {
   const from = s.lastRequestAt
-  const at = from + s.every
+  // An always window ends ten minutes early, so its handoff goes now; any other goes at the slot its next ping would have taken.
+  const at = s.always ? now : from + s.every
   const warm = from > 0 && !s.compacted && !isCold(s, now) && at < from + TTL_MS
   const offs = s.offs
   await stop($, s, null)
@@ -808,7 +818,7 @@ function card(s: State, now: number): string {
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
-  const idle = s.always ? 'off until the next turn, which arms 6h00m (always)' : 'off (/keepwarm to arm it for 6h00m)'
+  const idle = s.always ? `off until the next turn, which arms ${fmtDuration(DEFAULT_WINDOW_MS)} (always)` : `off (/keepwarm to arm it for ${fmtDuration(DEFAULT_WINDOW_MS)})`
   lines.push(`keepwarm    ${s.deadline || s.handoffAt ? (keepwarmText(s, now) ?? '').replace(/^keepwarm /, s.deadline ? 'on, ' : '') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const idleWhy = idleBlock(s, now)
   lines.push(`handoff     idle handoff ${!s.idleHandoff ? 'off (/keepwarm idle-handoff on)'
@@ -824,7 +834,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
+    hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, sessionOff: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, handoffAt: 0, handoff: null, handoffToken: 0, windows: 0, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, stepCost: null,
     idleHandoff: true, idleRev: 0, idleQ: Promise.resolve(), ctxLive: false, turnSeen: false, idleDone: false, inTurn: false, ending: 0, windowPreparing: 0, stalled: false, windowPrepToken: 0, idle: null, idleGen: 0,
@@ -890,7 +900,8 @@ export const register: Register = on => {
     s.deadline = typeof saved === 'number' && saved > now ? saved : 0
     s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
     s.guard = savedGuard === 'warn' ? 'warn' : 'refuse'
-    s.always = (await $.store.get(KEY_ALWAYS)) === true
+    // On by default (jl.3): only /keepwarm always off stores false.
+    s.always = (await $.store.get(KEY_ALWAYS)) !== false
     s.idleHandoff = (await $.store.get(KEY_IDLE)) !== false
     // Always means a fresh default window every session, whatever the last one left behind.
     if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
@@ -898,8 +909,8 @@ export const register: Register = on => {
     if (usage.context.tokens) s.ctx = usage.context.tokens
     await $.command.register({
       name: 'keepwarm',
-      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always, off, status, or idle-handoff on|off (cache-tax)',
-      argumentHint: '[6h | always | off | status | idle-handoff on|off]',
+      description: 'Keep the prompt cache warm: bare for 12h, a window such as 90m, always, always off, off, status, or idle-handoff on|off (cache-tax)',
+      argumentHint: '[12h | always | always off | off | status | idle-handoff on|off]',
       immediate: true,
     })
     await $.command.register({
@@ -933,6 +944,7 @@ export const register: Register = on => {
       resetForClear(s)
       s.sid = await $.session.id()
       // No session.start fires after /clear, so this is where always arms the new conversation.
+      s.sessionOff = false
       if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
       // A window armed while this handler awaited lost its timer to resetForClear; arm it again.
       else if (s.deadline) await arm($, s)
@@ -973,22 +985,32 @@ export const register: Register = on => {
         : 'idle handoff off'
       return { text: failed ? `${what}, for this session only: saving it failed (${failed})` : what }
     }
-    if (words[0] === 'off') {
+    if (words[0] === 'off' || (words[0] === 'always' && words[1] === 'off')) {
+      const global = words[0] === 'always'
       cancelQueued(s)
       // An explicit off ends this stretch's idle handoff too; the next turn with usage brings it back.
       s.idleDone = true
       invalidateIdle(s)
-      const wasAlways = s.always
-      await stop($, s, null, true)
-      return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
+      // Session off: always stays on for other and new sessions, but stops rolling here. Counted as an off,
+      // so a window being opened at this moment is not written back.
+      if (!global) {
+        s.sessionOff = true
+        s.offs++
+      }
+      await stop($, s, null, global)
+      if (global) return { text: 'keepwarm always is off: new sessions no longer start a window (/keepwarm always turns it back on)' }
+      return { text: s.always ? `keepwarm is off for this session; new sessions still start ${fmtDuration(DEFAULT_WINDOW_MS)} (/keepwarm always off turns that off)` : 'keepwarm is off' }
     }
+    // Any arming command brings this session back under always.
+    if (words[0] !== 'status') s.sessionOff = false
     const now = await $.clock.now()
     if (words[0] === 'always') {
+      if (words[1] && words[1] !== 'on') return { text: '/keepwarm always takes on or off' }
       s.always = true
       await $.store.set(KEY_ALWAYS, true)
       await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
       const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      return { text: `keepwarm always on: every session stays warm until ${fmtDuration(DEFAULT_WINDOW_MS)} after its last turn; /keepwarm off turns it off for good${cold}` }
+      return { text: `keepwarm always on: every session stays warm until ${fmtDuration(DEFAULT_WINDOW_MS)} after its last turn; /keepwarm always off turns it off for good${cold}` }
     }
     if (!words.length) {
       await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
@@ -1106,9 +1128,9 @@ export const register: Register = on => {
     const h = s.handoff
     const handoffTurn = h !== null && h.phase === 'running' && h.turnId === e.turnId
     if (e.usage && !handoffTurn) {
-      const shared = (await $.store.get(KEY_ALWAYS)) === true
+      const shared = (await $.store.get(KEY_ALWAYS)) !== false
       if (s.offs === offs) s.always = shared
-      if (s.always) await startWindow($, s, Math.max(DEFAULT_WINDOW_MS, s.deadline - now), PING_AFTER_MS, offs)
+      if (s.always && !s.sessionOff) await startWindow($, s, Math.max(DEFAULT_WINDOW_MS, s.deadline - now), PING_AFTER_MS, offs)
     }
     const u = e.usage
     if (u) {
