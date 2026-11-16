@@ -1,4 +1,4 @@
-import type { EngineInterface, PromptSubmitInput, PromptSubmitResult, Register, TurnCompleteInput } from 'claude-code'
+import type { EngineInterface, FsEntry, PromptSubmitInput, PromptSubmitResult, Register, TurnCompleteInput } from 'claude-code'
 import { statusIcons } from './status-icons'
 
 const TTL_MS = 60 * 60 * 1000
@@ -23,6 +23,7 @@ const HANDOFF_FINISH_MS = 20 * 60 * 1000
 const IDLE_HANDOFF_MS = 50 * 60 * 1000
 const IDLE_HANDOFF_TOKENS = 200000
 const KEY_IDLE = 'idleHandoff'
+const KEY_HANDOVER = 'handover'
 const KEEPWARM_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - keepwarm_handover\.md$/
 const ANY_HANDOVER = /^\d{4}-\d{2}-\d{2}_\d{4}(_\d+)? - (keepwarm_)?handover\.md$/
 
@@ -318,6 +319,10 @@ function deadlineKey(s: State): string {
 
 function everyKey(s: State): string {
   return `${KEY_EVERY}:${s.sid}`
+}
+
+function handoverKey(s: State): string {
+  return `${KEY_HANDOVER}:${s.sid}`
 }
 
 /** Clears this session's own dead window and the bare keys a store written before 2.1.1 still holds. Other sessions' keys are never touched: a read followed by a delete cannot be made atomic against their renewal. */
@@ -751,23 +756,43 @@ async function reportHandoff($: EngineInterface, s: State, h: Handoff, e: TurnCo
   try {
     if (!h.before) throw new Error('the folder could not be listed before the handoff')
     const made = (await $.fs.list(h.dir)).filter(f => KEEPWARM_HANDOVER.test(f.name) && !h.before!.has(f.name) && f.kind === 'file' && !f.isLink && f.size > 0)
-    if (made.length) $.ui.log(made.map(f => `handover file appeared: ${f.name} (${f.size.toLocaleString('en-US')} bytes)`).join('\n'))
-    else $.ui.log(`no new handover file in ${h.dir}`)
+    if (made.length) {
+      $.ui.log(made.map(f => `handover file appeared: ${f.name} (${f.size.toLocaleString('en-US')} bytes)`).join('\n'))
+      // Remembered per session, so a later start names this session's own handover and not another's.
+      const mine = newestFirst(made)[0]!
+      try {
+        await $.store.set(handoverKey(s), { dir: h.dir, name: mine.name })
+      } catch (err) {
+        $.ui.log(`could not record the handover for this session (${err instanceof Error ? err.message : String(err)})`)
+      }
+    } else $.ui.log(`no new handover file in ${h.dir}`)
   } catch (err) {
     $.ui.log(`could not check for the handover (${err instanceof Error ? err.message : String(err)})`)
   }
 }
 
-/** The newest handover in the session's folder, named once at start. */
-async function noticeHandover($: EngineInterface) {
+function newestFirst(files: FsEntry[]): FsEntry[] {
+  return [...files].sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : -1))
+}
+
+/** The handover this session wrote, named once at start. Every session in a folder shares it, so the newest file
+ * there is often another session's: it is named only as that, never as this session's. */
+async function noticeHandover($: EngineInterface, s: State) {
   try {
     const dir = await $.session.cwd()
-    const newest = (await $.fs.list(dir))
-      .filter(f => ANY_HANDOVER.test(f.name) && f.kind === 'file' && !f.isLink)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : -1))[0]
-    if (newest) $.ui.log(`last handover in this folder: ${newest.name}`)
+    const found = (await $.fs.list(dir)).filter(f => ANY_HANDOVER.test(f.name) && f.kind === 'file' && !f.isLink)
+    const rec = await $.store.get(handoverKey(s))
+    const name = rec && typeof rec === 'object' && (rec as { dir?: unknown }).dir === dir ? (rec as { name?: unknown }).name : undefined
+    if (typeof name === 'string' && found.some(f => f.name === name)) {
+      $.ui.log(`this session's handover: ${name}`)
+      return
+    }
+    // A record whose file has gone is dropped, so the store does not keep it.
+    if (rec !== undefined) await $.store.delete(handoverKey(s))
+    const newest = newestFirst(found)[0]
+    if (newest) $.ui.log(`no handover recorded for this session. Newest in this folder, possibly another session's: ${newest.name}`)
   } catch {
-    // A folder that cannot be listed just gets no notice.
+    // A folder or store that cannot be read just gets no notice.
   }
 }
 
@@ -924,7 +949,7 @@ export const register: Register = on => {
     if (commands.some(c => c.name === 'cache-tax:status')) {
       $.ui.log('the hook form (cache-tax@claude-code-hooks) is also installed, so a cold send is warned about or refused twice. Uninstall it, or /cache-tax guard warn here.')
     }
-    await noticeHandover($)
+    await noticeHandover($, s)
     updateStatus($, s, now)
     return r
   })

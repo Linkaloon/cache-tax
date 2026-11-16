@@ -2344,11 +2344,55 @@ describe('keepwarm handover', () => {
     expect(handed(w)[0]).toMatch(/, n\/a$/)
   })
 
-  test('session start names the newest handover in the folder', async ($, on) => {
+  test('with no handover recorded, session start names the newest only as possibly another session\'s', async ($, on) => {
     mock.clock(on, { now: START })
     const w = world(on, [], { files: [file('2026-10-19_0900 - handover.md', 10, 'file', 5), file('2026-10-20_1450 - keepwarm_handover.md', 10, 'file', 9), file('2026-10-21_0000 - handover.md', 10, 'dir', 99), file('handover.md', 10, 'file', 100)] })
     await $.session.start(session)
-    expect(w.logs).toContain('last handover in this folder: 2026-10-20_1450 - keepwarm_handover.md')
+    expect(w.logs).toContain('no handover recorded for this session. Newest in this folder, possibly another session\'s: 2026-10-20_1450 - keepwarm_handover.md')
+    expect(w.logs.some(l => l.startsWith('this session\'s handover'))).toBe(false)
+  })
+
+  test('a handoff records its file for this session, and the next start names it over a newer one', async ($, on) => {
+    const store = new Map<string, unknown>()
+    const files: FsEntry[] = [file('notes.md')]
+    const { clock, w } = await setup($, on, { files, store })
+    await clock.advance(SLOT)
+    await $.prompt.submit(own)
+    const turnId = await startTurn($)
+    files.push(file(NAME, 4200, 'file', 10))
+    await finish($, turnId)
+    expect(store.get('handover:S1')).toEqual({ dir: '/work', name: NAME })
+    // Another session in the same folder writes a newer handover.
+    files.push(file('2026-10-21_0900 - keepwarm_handover.md', 900, 'file', 20))
+    await $.session.start(session)
+    expect(w.logs).toContain(`this session's handover: ${NAME}`)
+    expect(w.logs.some(l => l.includes('2026-10-21_0900'))).toBe(false)
+  })
+
+  test('another session\'s record is not this session\'s handover', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['handover:S1', { dir: '/work', name: NAME }]])
+    const w = world(on, [], { sid: 'S2', store, files: [file(NAME, 10, 'file', 9)] })
+    await $.session.start(session)
+    expect(w.logs).toContain(`no handover recorded for this session. Newest in this folder, possibly another session's: ${NAME}`)
+    expect(store.has('handover:S1')).toBe(true)
+  })
+
+  test('a recorded handover whose file has gone is dropped, and the notice falls back', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['handover:S1', { dir: '/work', name: NAME }]])
+    const w = world(on, [], { store, files: [file('2026-10-21_0900 - keepwarm_handover.md', 10, 'file', 9)] })
+    await $.session.start(session)
+    expect(store.has('handover:S1')).toBe(false)
+    expect(w.logs).toContain('no handover recorded for this session. Newest in this folder, possibly another session\'s: 2026-10-21_0900 - keepwarm_handover.md')
+  })
+
+  test('a record from another folder is not named', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['handover:S1', { dir: '/elsewhere', name: NAME }]])
+    const w = world(on, [], { store, files: [file(NAME, 10, 'file', 9)] })
+    await $.session.start(session)
+    expect(w.logs.some(l => l.startsWith('this session\'s handover'))).toBe(false)
   })
 })
 
