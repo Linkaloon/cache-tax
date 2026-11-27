@@ -199,4 +199,4 @@ To go back to upstream, run `claude plugin install cache-tax@claude-code-mods`.
 
 ### Credit
 
-cache-tax is by [Karan Bansal](https://github.com/karanb192), MIT, and this fork keeps that licence. The window-end handoff is [pacaya](https://github.com/pacaya/cache-tax)'s design, ported here rather than cherry-picked, so it does not appear in this repository's history under their name. The idle handoff, the tests around both, and the changed defaults are mine.
+cache-tax is by [Karan Bansal](https://github.com/karanb192), MIT, and this fork keeps that licence. The window-end handoff is by Alexander Yazvetsky ([pacaya](https://github.com/pacaya/cache-tax)), rebased here onto 2.3.0 with their authorship intact on commit `9993689`. The idle handoff, the tests around both, and the changed defaults are mine.
