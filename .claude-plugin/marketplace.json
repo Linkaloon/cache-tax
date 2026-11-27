@@ -5,7 +5,7 @@
     {
       "name": "cache-tax",
       "source": "./",
-      "description": "cache-tax 2.3.0 with the keepwarm handover (local build)"
+      "description": "cache-tax 2.3.0 plus the window-end handoff and the idle handoff"
     }
   ]
 }
