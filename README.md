@@ -174,15 +174,29 @@ npx -p typescript tsc -p .
 
 Generated declarations live in `.claude-plugin/types/`. Keep them untracked.
 
-## Local build (branch `jl`)
+## This fork
 
-This clone at `~/code/cache-tax` is what is installed, as `cache-tax@jl-mods`. It is upstream karanb192/cache-tax plus the keepwarm handover (jl.1) and the idle handoff (jl.2, plan `docs/jl/PLAN-idle-handoff.md`). The plan and its review log are in `docs/jl/`. Never rebase in this clone directly.
+A fork of [karanb192/cache-tax](https://github.com/karanb192/cache-tax). Everything documented above still applies. Branch `main` tracks upstream; the additions live on `jl`, which is this repository's default branch.
 
-To take an upstream release:
+**Window-end handoff (jl.1).** When a keepwarm window ends on a warm cache, the mod runs `/handoff keepwarm` at the slot the next ping would have taken, while the cache can still be read. This is a port of [pacaya](https://github.com/pacaya/cache-tax)'s window-end handoff onto 2.3.0, with an always-loop guard and the single-flight and admission checks described above.
 
-1. `git -C ~/code/cache-tax fetch --multiple origin pacaya`
-2. `git -C ~/code/cache-tax worktree add -b jl-next ../cache-tax-next jl`
-3. In `../cache-tax-next`: `git rebase origin/main`, resolve conflicts, then `claude plugin validate .` and `claude plugin test .`. Bump the version to `<upstream>-jl.1` and commit.
-4. In `~/code/cache-tax`, with a clean tree: `git tag jl-before-<date>` (the rollback point), then `git reset --hard jl-next`.
-5. Run `claude plugin marketplace update jl-mods` and `claude plugin update cache-tax@jl-mods`, then `/reload-plugins` or restart sessions. If anything breaks, `git reset --hard jl-before-<date>` and update again.
-6. `git worktree remove ../cache-tax-next` and `git branch -d jl-next`. Check pacaya's new commits at the same time.
+**Idle handoff (jl.2).** With no window armed and `always` off, a conversation at 200,000 live context tokens or more gets one `/handoff keepwarm` after 50 idle minutes, in place of Claude Code's idle compaction.
+
+**Changed defaults (jl.3, jl.4).** Windows run twelve hours rather than six, `always` is on by default, and a session names its own recorded handover at start.
+
+Both handoff features need a slash command named exactly `handoff`. Without one, windows end exactly as they do upstream and nothing else changes. A skill that works with this fork is at [Linkaloon/handoff](https://github.com/Linkaloon/handoff).
+
+### Install this fork
+
+    claude plugin marketplace add Linkaloon/cache-tax
+    claude plugin install cache-tax@jl-mods
+
+Restart Claude Code or run `/reload-plugins`. For the handover features, add the skill as well:
+
+    git clone https://github.com/Linkaloon/handoff ~/.claude/skills/handoff
+
+To go back to upstream, run `claude plugin install cache-tax@claude-code-mods`.
+
+### Credit
+
+cache-tax is by [Karan Bansal](https://github.com/karanb192), MIT, and this fork keeps that licence. The window-end handoff is [pacaya](https://github.com/pacaya/cache-tax)'s design, ported here rather than cherry-picked, so it does not appear in this repository's history under their name. The idle handoff, the tests around both, and the changed defaults are mine.
