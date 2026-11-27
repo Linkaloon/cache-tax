@@ -3,7 +3,8 @@
   "version": "2.3.0-jl.4",
   "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and stops a cold send once with its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+.",
   "author": {
-    "name": "Karan Bansal"
+    "name": "Karan Bansal and Jeremy Link"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "homepage": "https://github.com/Linkaloon/cache-tax"
 }
